@@ -1,5 +1,6 @@
 import {invoke} from '@tauri-apps/api/core';
 import {computed, ref} from 'vue';
+import i18n from '../../i18n';
 import {buildLibraryRequest, normalizeLibraryPage} from './mcs_api_contract';
 import type {McsCategory, McsCollection, McsFilters, McsVersion, McsVersionDetail} from './mcs_api_contract';
 
@@ -11,7 +12,7 @@ export const mcsConnectionDialog = ref(false);
 export const mcsConnectionBusy = ref(false);
 export const mcsConnectionError = ref('');
 export const mcsBlueprintCount = ref<number>();
-export const mcsStatusLabel = computed(() => ({disconnected: '未连接蓝图站', restoring: '恢复站点连接…', checking: '正在连接蓝图站…', connected: '蓝图站已连接', offline: '站点暂不可用', invalid: '连接已失效 · 请重新连接', limited: '站点权限不足'}[mcsStatus.value]));
+export const mcsStatusLabel = computed(() => i18n.global.t(`desktop.site_${mcsStatus.value}`));
 interface Connection { connected: boolean; persisted: boolean; blueprintCount?: number }
 let sessionEpoch = 0;
 let restoreRequest: Promise<void> | undefined;

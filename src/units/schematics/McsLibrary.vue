@@ -1,18 +1,28 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch} from 'vue';
 import dayjs from 'dayjs';
+import {useI18n} from 'vue-i18n';
 import McsPreview from './McsPreview.vue';
+import FormatIcon from './FormatIcon.vue';
+import {blueprintFormats} from '../../modules/blueprint_formats';
 import {fetchMcSchematics, fetchMcsCategories, fetchMcsVersion, fetchMcsVersions, importMcsVersion, mcsConnected, mcsErrorMessage, mcsSessionRevision, mcsConnectionDialog, mcsStatusLabel} from '../../modules/web_schematic/mcs_api';
 import {useRoute} from 'vue-router';
-import {blueprintWebUrl, formatLabel, mergeLibraryItems, sourceFormats} from '../../modules/web_schematic/mcs_api_contract';
+import {blueprintWebUrl, formatLabel as siteFormat, mergeLibraryItems, sourceFormats} from '../../modules/web_schematic/mcs_api_contract';
 import type {McsCategory, McsCollection, McsFilters, McsLibraryItem, McsVersion, McsVersionDetail} from '../../modules/web_schematic/mcs_api_contract';
 import {openLink, toast} from '../../modules/others';
 import {markLocalSchematicsDirty} from '../../modules/upload_schematic';
 import {fetchUserData} from '../../modules/user_data';
 
+const {t: $t, locale} = useI18n();
+const formatLabel = (source?: string) => {
+  const format = blueprintFormats.find(item => item.source === source);
+  if (!format) return $t('desktop.unknown');
+  return locale.value === 'zh' ? siteFormat(source) : `${format.title} · .${format.extension}`;
+};
+const compactFormat = (source?: string) => sourceFormats.find(entry => entry.value === source)?.extension ?? formatLabel(source);
+const formatId = (source?: string) => blueprintFormats.find(f => f.source === source)?.id ?? 0;
 const collection = ref<McsCollection>('public');
 const route = useRoute();
-watch(() => route.query.collection, value => { if (['public', 'mine', 'favourites'].includes(String(value))) collection.value = value as McsCollection; }, {immediate: true});
 const filters = reactive<McsFilters>({keyword: '', sort: 'latest', featured: false, category: '', format: '', gameVersion: ''});
 const items = shallowRef<McsLibraryItem[]>([]);
 const categories = shallowRef<McsCategory[]>([]);
@@ -22,7 +32,32 @@ const categoryError = ref(false);
 const totalCount = ref<number>();
 const hasMore = ref(true);
 const expanded = ref(false);
+const filterCount = computed(() => [filters.category, filters.format, filters.gameVersion,
+  collection.value === 'public' && filters.featured, collection.value === 'public' && filters.sort !== 'latest'].filter(Boolean).length);
+watch(() => route.fullPath, () => {
+  if (route.name !== 'schematic' || route.query.source !== 'web') return;
+  const {collection: target, q, format} = route.query;
+  collection.value = target === 'mine' || target === 'favourites' ? target : 'public';
+  filters.keyword = typeof q === 'string' ? q : '';
+  filters.format = sourceFormats.find(item => item.value === format)?.value ?? '';
+  filters.gameVersion = '';
+  filters.category = '';
+  filters.featured = false;
+  expanded.value = !!filters.format;
+}, {immediate: true});
 const list = ref<any>();
+const container = ref<HTMLElement>();
+const gallery = ref(true);
+const columns = ref(3);
+const cardsPerRow = computed(() => gallery.value ? columns.value : 1);
+const rows = computed(() => {
+  const result: McsLibraryItem[][] = [];
+  const size = cardsPerRow.value;
+  for (let i = 0; i < items.value.length; i += size) result.push(items.value.slice(i, i + size));
+  return result;
+});
+let resize: ResizeObserver | undefined;
+watch([cardsPerRow, gallery], () => list.value?.scrollToIndex(0), {flush: 'post'});
 const authenticated = computed(() => collection.value !== 'public');
 const needsKey = computed(() => authenticated.value && !mcsConnected.value);
 let cursor: string | undefined;
@@ -33,12 +68,19 @@ let retryAt = 0;
 let replaceNextPage = true;
 let scheduled = false;
 
-const sorts = [{title: '最新更新', value: 'latest'}, {title: '最早更新', value: 'oldest'}, {title: '热门优先', value: 'popular'}, {title: '较少热度优先', value: 'least_popular'}];
-const gameVersions = [
-  {title: '基岩版', value: 'bedrock'}, {title: 'Java 1.7.10', value: 'java-1.7.10'},
+const sorts = computed(() => [
+  {title: $t('desktop.webNewest'), value: 'latest'}, {title: $t('desktop.webOldest'), value: 'oldest'},
+  {title: $t('desktop.webPopular'), value: 'popular'}, {title: $t('desktop.webLeast'), value: 'least_popular'},
+]);
+const anyFilter = computed(() => ({title: $t('desktop.webAny'), value: ''}));
+const categoryOptions = computed(() => [anyFilter.value, ...categories.value.map(({name, slug}) => ({title: name, value: slug}))]);
+const formatOptions = computed(() => [anyFilter.value, ...sourceFormats.map(({value}) => ({title: formatLabel(value), value}))]);
+const gameVersions = computed(() => [
+  anyFilter.value,
+  {title: 'Bedrock', value: 'bedrock'}, {title: 'Java 1.7.10', value: 'java-1.7.10'},
   ...Array.from({length: 10}, (_, i) => ({title: `Java 1.${i + 12}`, value: `java-1.${i + 12}`})),
-  {title: '版本未知', value: 'unknown'},
-];
+  {title: $t('desktop.unknown'), value: 'unknown'},
+]);
 
 function invalidate() {
   generation++;
@@ -58,7 +100,7 @@ async function loadMore(reset = false) {
   scheduled = false;
   reset = reset || replaceNextPage;
   if (Date.now() < retryAt) {
-    error.value = `请求过于频繁，请约 ${Math.ceil((retryAt - Date.now()) / 1000)} 秒后重试`;
+    error.value = $t('desktop.webRetryTime', {count: Math.ceil((retryAt - Date.now()) / 1000)});
     return;
   }
   const request = generation;
@@ -142,7 +184,7 @@ async function loadVersions() {
   try {
     const result = await fetchMcsVersions(selected.value.id, authenticated.value, versionsCursor.value);
     if (request !== versionEpoch) return;
-    if (!Array.isArray(result.items)) throw new Error('版本列表格式不正确');
+    if (!Array.isArray(result.items)) throw new Error($t('desktop.webInvalid'));
     versions.value = [...new Map([...versions.value, ...result.items].map(item => [item.number, item])).values()];
     versionsCursor.value = result.nextCursor || undefined;
   } catch (cause) { if (request === versionEpoch) versionsError.value = mcsErrorMessage(cause); }
@@ -181,104 +223,130 @@ async function importSelected() {
     const result = await importMcsVersion(item.id, selectedVersion.value, authenticated.value);
     markLocalSchematicsDirty();
     void fetchUserData();
-    toast.success(`已导入本地蓝图库：${result.filename}`);
+    toast.success($t('desktop.webImported', {file: result.filename}));
     closeDetails();
   } catch (cause) { detailsError.value = mcsErrorMessage(cause); }
   finally { importing.value = undefined; }
 }
 
-const formatTime = (value: string) => dayjs(value).isValid() ? dayjs(value).format('YYYY/MM/DD HH:mm') : '时间未知';
+const formatTime = (value: string) => dayjs(value).isValid() ? dayjs(value).format('YYYY/MM/DD HH:mm') : '—';
 const fileSize = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MiB` : `${(bytes / 1024).toFixed(1)} KiB`;
-onMounted(() => { void loadMore(true); void loadCategories(); });
-onBeforeUnmount(() => { invalidate(); closeDetails(); });
+onMounted(() => {
+  resize = new ResizeObserver(([entry]) => {
+    const width = entry.contentRect.width;
+    if (width > 0) columns.value = Math.max(1, Math.min(5, Math.floor(width / 280)));
+  });
+  if (container.value) resize.observe(container.value);
+  void loadMore(true);
+  void loadCategories();
+});
+onBeforeUnmount(() => { resize?.disconnect(); invalidate(); closeDetails(); });
 </script>
 
 <template>
-  <section class="mcs-library" aria-label="MCS 在线蓝图库">
-    <div class="library-controls pa-3">
-      <div class="d-flex align-center flex-wrap ga-2 mb-3">
-        <v-btn-toggle v-model="collection" mandatory density="compact" color="info" variant="tonal" divided aria-label="蓝图范围">
-          <v-btn value="public" size="small">公开蓝图</v-btn>
-          <v-btn value="mine" size="small">我的蓝图</v-btn>
-          <v-btn value="favourites" size="small">我的收藏</v-btn>
+  <section ref="container" class="mcs-library" :class="{gallery}" :aria-label="$t('desktop.webLibrary')">
+    <div class="library-controls">
+      <div class="site-tools">
+        <v-btn-toggle v-model="collection" mandatory density="compact" :aria-label="$t('desktop.webScope')">
+          <v-btn value="public" size="small">{{ $t('desktop.webPublic') }}</v-btn>
+          <v-btn value="mine" size="small">{{ $t('desktop.myBlueprints') }}</v-btn>
+          <v-btn value="favourites" size="small">{{ $t('desktop.favourites') }}</v-btn>
         </v-btn-toggle>
-        <v-spacer />
-        <v-btn size="small" variant="text" prepend-icon="mdi-account-circle-outline" @click="mcsConnectionDialog = true">{{ mcsStatusLabel }}</v-btn>
-        <v-btn size="small" variant="text" icon="mdi-refresh" aria-label="刷新蓝图" :disabled="loading || needsKey" @click="reload()" />
-      </div>
-      <div v-if="collection !== 'favourites'" class="d-flex ga-2 align-center">
-        <v-text-field v-model="filters.keyword" label="搜索名称或简介" prepend-inner-icon="mdi-magnify" variant="outlined" density="compact" hide-details clearable maxlength="120" />
-        <v-btn variant="tonal" size="small" :aria-expanded="expanded" @click="expanded = !expanded" prepend-icon="mdi-filter-variant">筛选</v-btn>
+        <template v-if="collection !== 'favourites'">
+          <v-text-field v-model="filters.keyword" :placeholder="$t('desktop.webQuery')" :aria-label="$t('desktop.webQuery')" prepend-inner-icon="mdi-magnify" hide-details clearable maxlength="120" />
+          <v-btn :variant="expanded || filterCount ? 'tonal' : 'outlined'" :color="expanded || filterCount ? 'primary' : undefined" :aria-expanded="expanded" @click="expanded = !expanded" prepend-icon="mdi-filter-variant">{{ $t('desktop.webFilters') }}<span v-if="filterCount"> · {{ filterCount }}</span></v-btn>
+        </template>
+        <v-spacer v-else />
+        <v-btn size="small" variant="text" icon="mdi-account-circle-outline" :title="mcsStatusLabel" :aria-label="mcsStatusLabel" @click="mcsConnectionDialog = true" />
+        <v-btn variant="text" size="small" :icon="gallery ? 'mdi-view-list-outline' : 'mdi-view-grid-outline'" :title="gallery ? $t('desktop.webRows') : $t('desktop.webGrid')" :aria-label="gallery ? $t('desktop.webRows') : $t('desktop.webGrid')" @click="gallery = !gallery"/>
+        <v-btn size="small" variant="text" icon="mdi-refresh" :aria-label="$t('desktop.webReload')" :disabled="loading || needsKey" @click="reload()" />
       </div>
       <v-expand-transition>
         <div v-if="expanded && collection !== 'favourites'" class="filter-grid mt-3">
-          <v-select v-model="filters.category" :items="categories" item-title="name" item-value="slug" label="分类" clearable density="compact" variant="outlined" hide-details />
-          <v-select v-model="filters.format" :items="sourceFormats" label="文件格式" clearable density="compact" variant="outlined" hide-details />
-          <v-select v-model="filters.gameVersion" :items="gameVersions" label="来源游戏版本" clearable density="compact" variant="outlined" hide-details />
-          <v-select v-model="filters.sort" :items="sorts" :disabled="collection !== 'public'" label="排序" density="compact" variant="outlined" hide-details />
-          <v-checkbox v-if="collection === 'public'" v-model="filters.featured" label="只看优选蓝图" density="compact" hide-details />
-          <v-btn v-if="categoryError" variant="text" color="warning" size="small" @click="loadCategories">分类加载失败，重试</v-btn>
+          <v-select v-model="filters.category" :items="categoryOptions" :label="$t('desktop.categories')" density="compact" variant="outlined" hide-details />
+          <v-select v-model="filters.format" :items="formatOptions" :label="$t('desktop.webFormat')" density="compact" variant="outlined" hide-details />
+          <v-select v-model="filters.gameVersion" :items="gameVersions" :label="$t('desktop.webGame')" density="compact" variant="outlined" hide-details />
+          <v-select v-model="filters.sort" :items="sorts" :disabled="collection !== 'public'" :label="$t('desktop.webSort')" density="compact" variant="outlined" hide-details />
+          <v-checkbox v-if="collection === 'public'" v-model="filters.featured" :label="$t('desktop.webFeaturedOnly')" density="compact" hide-details />
+          <v-btn v-if="categoryError" variant="text" color="warning" size="small" @click="loadCategories">{{ $t('desktop.webRetryCategories') }}</v-btn>
         </div>
       </v-expand-transition>
     </div>
     <v-progress-linear :indeterminate="loading" :active="loading" height="2" color="info" class="flex-grow-0" />
-    <v-alert v-if="needsKey" type="info" variant="tonal" class="ma-3" density="compact">此范围需要 account:read 权限。连接 API Key 后可只读查看，发布和修改请前往网站。</v-alert>
+    <div v-if="needsKey" class="empty-library">
+      <v-btn variant="tonal" color="primary" prepend-icon="mdi-account-circle-outline" @click="mcsConnectionDialog = true">{{ $t('desktop.webConnect') }}</v-btn>
+    </div>
     <v-alert v-else-if="error" type="error" variant="tonal" class="ma-3" density="compact" role="alert">
       {{ error }}
-      <template #append><v-btn size="small" variant="text" @click="loadMore(!items.length)">重试</v-btn></template>
+      <template #append><v-btn size="small" variant="text" @click="loadMore(!items.length)">{{ $t('desktop.retry') }}</v-btn></template>
     </v-alert>
-    <v-virtual-scroll v-if="!needsKey && items.length" ref="list" :items="items" :item-height="152" class="blueprint-virtual-list" @scroll.passive="onScroll">
-      <template #default="{ item }">
-        <article :key="item.id" class="blueprint-row" :data-blueprint-id="item.id">
-          <McsPreview :id="item.id" :version="item.version" :src="item.previewUrl" :authenticated="authenticated" />
-          <div class="blueprint-info">
-            <div class="d-flex align-center ga-2">
-              <h3 class="text-subtitle-1 font-weight-medium text-truncate" :title="item.title">{{ item.title }}</h3>
-              <v-chip v-if="item.featured" size="x-small" color="amber-darken-2">优选</v-chip>
-              <v-chip v-if="item.visibility === 'private'" size="x-small">私有</v-chip>
+    <v-virtual-scroll v-if="!needsKey && items.length" ref="list" :key="`${gallery}-${cardsPerRow}`" :items="rows"
+                      :item-height="gallery ? 292 : 132" class="blueprint-virtual-list" @scroll.passive="onScroll">
+      <template #default="{ item: row }">
+        <div class="result-row" :style="{gridTemplateColumns: `repeat(${cardsPerRow}, minmax(0, 1fr))`}">
+          <article v-for="item in row" :key="item.id" class="blueprint-row" :data-blueprint-id="item.id">
+            <button class="cover" :disabled="!item.available || !!importing" :aria-label="item.title" @click="openDetails(item)">
+              <McsPreview :id="item.id" :version="item.version" :src="item.previewUrl" :authenticated="authenticated">
+                <FormatIcon :type="formatId(item.sourceFormat)" :size="52" />
+              </McsPreview>
+              <span v-if="item.featured" class="featured"><v-icon icon="mdi-star" size="14"/> {{ $t('desktop.webFeatured') }}</span>
+              <span v-if="item.visibility === 'private'" class="private"><v-icon icon="mdi-lock-outline" size="14"/> {{ $t('desktop.webPrivate') }}</span>
+            </button>
+            <div class="blueprint-info">
+              <h3 class="ui-truncate" :title="item.title">{{ item.title }}</h3>
+              <p v-if="!gallery && item.description" class="ui-truncate" :title="item.description">{{ item.description }}</p>
+              <div class="item-meta">
+                <span v-if="item.author" class="ui-truncate" :title="item.author"><v-icon size="15" icon="mdi-account-outline"/> {{ item.author }}</span>
+                <span class="ui-truncate" :title="formatLabel(item.sourceFormat)">{{ gallery ? compactFormat(item.sourceFormat) : formatLabel(item.sourceFormat) }} · v{{ item.version || '?' }}</span>
+                <span v-if="!gallery && item.category" class="ui-truncate">{{ item.category }}</span>
+                <span v-if="item.downloads !== undefined"><v-icon size="15" icon="mdi-download-outline"/> {{ item.downloads }}</span>
+              </div>
+              <p v-if="!gallery">{{ formatTime(item.updatedAt) }}<template v-if="item.gameVersion && item.gameVersion !== 'unknown'"> · {{ item.gameVersion }}</template></p>
             </div>
-            <p class="text-body-2 text-medium-emphasis text-truncate mb-2" :title="item.description">{{ item.description || '暂无简介' }}</p>
-            <div class="d-flex align-center flex-wrap ga-2 text-caption text-medium-emphasis">
-              <span v-if="item.author"><v-icon size="14" icon="mdi-account-outline" /> {{ item.author }}</span>
-              <span>{{ formatLabel(item.sourceFormat) }} · v{{ item.version || '?' }}</span>
-              <span v-if="item.category">{{ item.category }}</span>
-              <span v-if="item.downloads !== undefined"><v-icon size="14" icon="mdi-download-outline" /> {{ item.downloads }}</span>
+            <div class="blueprint-actions">
+              <v-btn size="small" variant="tonal" color="primary" :disabled="!item.available || !!importing" :loading="importing === item.id" @click="openDetails(item)">{{ $t('desktop.webBrowseVersions') }}</v-btn>
+              <v-btn size="small" variant="text" append-icon="mdi-open-in-new" :disabled="!item.slug" @click="openLink(blueprintWebUrl(item))">{{ $t('desktop.webOpen') }}</v-btn>
             </div>
-            <div class="text-caption text-medium-emphasis mt-1">{{ formatTime(item.updatedAt) }}<span v-if="item.gameVersion && item.gameVersion !== 'unknown'"> · {{ item.gameVersion }}</span></div>
-          </div>
-          <div class="d-flex flex-column ga-2 blueprint-actions">
-            <v-btn size="small" variant="tonal" color="info" :disabled="!item.available || !!importing" :loading="importing === item.id" @click="openDetails(item)">选择版本导入</v-btn>
-            <v-btn size="small" variant="text" :disabled="!item.slug" @click="openLink(blueprintWebUrl(item))">前往网站</v-btn>
-          </div>
-        </article>
+          </article>
+        </div>
       </template>
     </v-virtual-scroll>
     <div v-else-if="!needsKey" class="empty-library text-medium-emphasis">
       <v-progress-circular v-if="loading" indeterminate color="info" size="28" />
-      <span v-else-if="!error">{{ collection === 'favourites' ? '还没有收藏的蓝图' : '没有符合条件的蓝图' }}</span>
+      <span v-else-if="!error">{{ $t(collection === 'favourites' ? 'desktop.webEmptyFavs' : 'desktop.noResults') }}</span>
     </div>
     <footer v-if="!needsKey" class="d-flex align-center justify-space-between px-3 py-2 text-caption text-medium-emphasis">
-      <span>已加载 {{ items.length }}<template v-if="totalCount !== undefined"> / {{ totalCount }}</template> 项</span>
-      <v-btn v-if="hasMore" size="small" variant="text" :loading="loading" @click="loadMore()">加载更多</v-btn>
-      <span v-else>已加载全部</span>
+      <span>{{ $t('desktop.webLoaded', {count: totalCount === undefined ? items.length : `${items.length} / ${totalCount}`}) }}</span>
+      <v-btn v-if="hasMore" size="small" variant="text" :loading="loading" @click="loadMore()">{{ $t('desktop.webNext') }}</v-btn>
+      <span v-else>{{ $t('desktop.webDone') }}</span>
     </footer>
 
-    <v-dialog :model-value="detailDialog" max-width="640" :persistent="!!importing" @update:model-value="value => { if (!value) closeDetails(); }">
-      <v-card :title="selected?.title || '选择蓝图版本'">
-        <v-card-text>
-          <v-select v-model="selectedVersion" :items="versions" :item-title="version => `v${version.number} · ${formatLabel(version.sourceFormat)} · ${formatTime(version.createdAt)}`" item-value="number" label="导入网站版本" variant="outlined" density="comfortable" :loading="versionsLoading" :disabled="!!importing" @update:model-value="loadDetail" />
-          <v-alert v-if="versionsError" type="warning" variant="tonal" density="compact" class="mb-3">{{ versionsError }} <v-btn variant="text" size="small" @click="loadVersions">重试版本列表</v-btn></v-alert>
-          <v-btn v-if="versionsCursor" size="small" variant="text" :loading="versionsLoading" @click="loadVersions">加载更早版本</v-btn>
+    <v-dialog :model-value="detailDialog" max-width="584" scrollable :persistent="!!importing" @update:model-value="value => { if (!value) closeDetails(); }">
+      <v-card :title="selected?.title || $t('desktop.webBrowseVersions')">
+        <v-card-text class="pt-3 pb-3">
+          <v-select v-model="selectedVersion" :items="versions" :item-title="version => `v${version.number} · ${formatLabel(version.sourceFormat)} · ${formatTime(version.createdAt)}`" item-value="number" :label="$t('desktop.webVersion')" variant="outlined" density="comfortable" :loading="versionsLoading" :disabled="!!importing" @update:model-value="loadDetail" />
+          <v-alert v-if="versionsError" type="warning" variant="tonal" density="compact" class="mb-3">{{ versionsError }} <v-btn variant="text" size="small" @click="loadVersions">{{ $t('desktop.webRetryVersions') }}</v-btn></v-alert>
+          <v-btn v-if="versionsCursor" size="small" variant="text" :loading="versionsLoading" @click="loadVersions">{{ $t('desktop.webLoadPrevious') }}</v-btn>
           <v-progress-linear v-if="detailsLoading" indeterminate color="info" class="mb-3" />
-          <div v-if="detail" class="text-body-2">
-            <p class="mb-2">原文件：{{ detail.originalFilename }}（{{ fileSize(detail.originalSourceByteSize) }}）</p>
-            <p v-if="detail.trustedAnalysis" class="mb-2">尺寸：{{ detail.trustedAnalysis.dimensions.x }} × {{ detail.trustedAnalysis.dimensions.y }} × {{ detail.trustedAnalysis.dimensions.z }} · {{ detail.trustedAnalysis.visibleBlockCount.toLocaleString() }} 个可见方块</p>
+          <div v-if="detail" class="version-overview" aria-live="polite">
+            <div class="version-file">
+              <FormatIcon :type="formatId(detail.sourceFormat)" :size="44" />
+              <div>
+                <strong>{{ detail.originalFilename }}</strong>
+                <div class="version-facts ui-muted">
+                  <span>{{ fileSize(detail.originalSourceByteSize) }}</span>
+                  <template v-if="detail.trustedAnalysis">
+                    <span><v-icon icon="mdi-cube-scan" size="16"/> {{ detail.trustedAnalysis.dimensions.x }} × {{ detail.trustedAnalysis.dimensions.y }} × {{ detail.trustedAnalysis.dimensions.z }}</span>
+                    <span>{{ $t('desktop.webCount', {count: detail.trustedAnalysis.visibleBlockCount.toLocaleString()}) }}</span>
+                  </template>
+                </div>
+              </div>
+            </div>
             <p v-if="detail.changelog" class="version-changelog">{{ detail.changelog }}</p>
           </div>
-          <v-alert v-if="detailsError" type="error" variant="tonal" density="compact" class="mt-3">{{ detailsError }} <v-btn v-if="!detail" variant="text" size="small" @click="loadDetail">重试</v-btn></v-alert>
-          <p class="text-caption text-medium-emphasis mt-4">导入所选版本的原始蓝图到本地库，不修改网站文件。需要转换格式或游戏版本时，可在导入后使用本地转换工具。</p>
+          <v-alert v-if="detailsError" type="error" variant="tonal" density="compact" class="mt-3">{{ detailsError }} <v-btn v-if="!detail" variant="text" size="small" @click="loadDetail">{{ $t('desktop.retry') }}</v-btn></v-alert>
         </v-card-text>
-        <v-card-actions><v-spacer /><v-btn :disabled="!!importing" @click="closeDetails">取消</v-btn><v-btn color="info" :loading="!!importing" :disabled="!detail || detailsLoading" @click="importSelected">下载并导入本地</v-btn></v-card-actions>
+        <v-card-actions><v-spacer /><v-btn :disabled="!!importing" @click="closeDetails">{{ $t('desktop.cancel') }}</v-btn><v-btn color="primary" variant="flat" prepend-icon="mdi-download-outline" :loading="!!importing" :disabled="!detail || detailsLoading" @click="importSelected">{{ $t('desktop.webImport') }}</v-btn></v-card-actions>
       </v-card>
     </v-dialog>
   </section>
@@ -286,13 +354,49 @@ onBeforeUnmount(() => { invalidate(); closeDetails(); });
 
 <style scoped>
 .mcs-library { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
-.library-controls { flex-shrink: 0; }
-.filter-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.blueprint-virtual-list { flex: 1 1 0; min-height: 160px; overflow-anchor: none; }
-.blueprint-row { height: 152px; display: flex; align-items: center; gap: 16px; padding: 12px 16px; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .07); box-sizing: border-box; }
+.library-controls { flex-shrink: 0; padding: 14px var(--ui-gap); }
+.site-tools { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.site-tools .v-input { flex: 1 0 180px; min-width: 0; margin-left: 8px; }
+.site-tools .v-btn--icon { border-radius: 8px; color: var(--ui-muted); }
+.site-tools .v-btn--icon + .v-btn--icon { margin-left: -6px; }
+.version-overview { border-radius: 10px; background: var(--ui-soft); padding: 16px 18px; overflow-wrap: anywhere; }
+.version-file, .version-facts { display: flex; align-items: center; gap: 14px; }
+.version-file strong { font-weight: 600; }
+.version-facts { margin-top: 3px; flex-wrap: wrap; gap: 4px 16px; font-size: .87rem; font-variant-numeric: tabular-nums; }
+.mcs-library footer { padding-inline: var(--ui-gap) !important; border-top: 1px solid var(--ui-line); }
+.filter-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 10px; align-items: center; }
+.library-controls { border-bottom: 1px solid var(--ui-line); }
+.blueprint-virtual-list { flex: 1 1 0; min-height: 0; overflow-anchor: none; }
+.result-row { display: grid; padding: 0 var(--ui-gap); gap: var(--ui-stack); }
+.blueprint-row { height: 132px; display: flex; align-items: center; gap: 16px; min-width: 0; padding: 12px 2px; border-bottom: 1px solid var(--ui-line); }
 .blueprint-info { flex: 1; min-width: 0; }
-.blueprint-actions { flex-shrink: 0; }
-.empty-library { display: flex; align-items: center; justify-content: center; gap: 12px; flex: 1; min-height: 180px; }
-.version-changelog { white-space: pre-wrap; max-height: 160px; overflow: auto; }
-@media (max-width: 1100px) { .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .blueprint-row { gap: 10px; padding-inline: 12px; } }
+.blueprint-info h3 { font-weight: 620; font-size: 1rem; }
+.item-meta, .blueprint-info p { color: var(--ui-muted); font-size: .84rem; line-height: 1.65; margin-top: 3px; }
+.item-meta { display: flex; align-items: center; gap: 10px; }
+.item-meta > span:last-child { white-space: nowrap; margin-left: auto; }
+.item-meta > span:not(:first-child) { flex-shrink: 0; max-width: 48%; }
+.blueprint-actions { display: flex; flex-direction: column; gap: 6px; }
+.cover { position: relative; overflow: hidden; border-radius: 8px; }
+.cover :deep(.mcs-preview) { width: 150px; height: 100px; border-radius: 0; background-color: var(--ui-soft); }
+.cover > :is(.featured, .private) { position: absolute; top: 8px; background: #15332ce0; color: white; font-size: .78rem; border-radius: 5px; padding: 2px 7px; }
+.cover .featured { left: 8px; }
+.cover .private { right: 8px; }
+.gallery .result-row { padding-block: 14px 2px; }
+.gallery .blueprint-row {
+  flex-direction: column; align-items: stretch; gap: 10px;
+  border: 1px solid var(--ui-line); border-radius: 12px; height: 276px;
+  overflow: hidden; padding: 0 0 12px;
+  transition: border-color var(--motion-fast) var(--ease-standard);
+}
+.gallery .blueprint-row:hover { border-color: var(--ui-accent); }
+.gallery .cover { border-radius: 0; }
+.gallery .cover :deep(.mcs-preview) { width: 100%; height: 152px; background: var(--ui-tint); color: var(--ui-accent); }
+.gallery .cover :deep(img) { transition: transform var(--motion-page) var(--ease-standard); }
+@media (prefers-reduced-motion: no-preference) { .gallery .cover:hover :deep(img) { transform: scale(1.025); } }
+.gallery .blueprint-info, .gallery .blueprint-actions { padding-inline: 12px; }
+.gallery .blueprint-actions { flex-direction: row; align-items: center; justify-content: space-between; }
+.empty-library { display: flex; align-items: center; justify-content: center; gap: 12px; flex: 1; min-height: 50px; }
+.version-changelog { white-space: pre-wrap; line-height: 1.65; border-top: 1px solid var(--ui-line); padding-top: 12px; margin-top: 14px; font-size: .92rem; }
+@media (max-width: 950px) { .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .blueprint-row { gap: 10px; } }
+@media (max-width: 650px) { .library-controls { max-height: 39%; overflow-y: auto; } .mcs-library:not(.gallery) .cover { display: none; } }
 </style>

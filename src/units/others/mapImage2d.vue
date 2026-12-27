@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import {computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, shallowRef, watch} from 'vue'
-import {materialName} from '../../modules/materials/block_names'
 import {ensureMapArtData, mapArtData} from '../../modules/map_art/map_art_data'
 import {toast} from '../../modules/others'
 import {encode_image, image_data, releaseProcessedImage} from '../../modules/map_art/encode_image'
@@ -11,6 +10,8 @@ import type {MapArtResult, RGB, ToolBlock} from '../../modules/toolbox/types'
 import {useI18n} from 'vue-i18n'
 const ToolPalettePicker = defineAsyncComponent(() => import('./ToolPalettePicker.vue'))
 const GeneratedBlueprintExport = defineAsyncComponent(() => import('./GeneratedBlueprintExport.vue'))
+const MapBuildGuide = defineAsyncComponent(() => import('./MapBuildGuide.vue'))
+const guideOpen = ref(false)
 const {t: $t, locale} = useI18n()
 const exportSettings = reactive({
   width: 128, height: 128, maxResolution: 2048,
@@ -21,10 +22,23 @@ const exportSettings = reactive({
   alphaThreshold: 127, backing: false, support: false, supportBlock: 'minecraft:stone',
 })
 const previewCanvas = ref<HTMLCanvasElement | null>(null)
-const resize = ref(1), isProcessing = ref(false), progress = ref(0)
+const resize = ref<number | null>(1), isProcessing = ref(false), progress = ref(0)
+const ratioLocked = ref(true)
+const controlPanel = ref<'base' | 'color' | 'output'>('base')
 const exportImageLoading = ref(false), dialog = ref(false), fullscreenDialog = ref(false)
 const selectedBlocks = ref<string[]>([])
-const mapImg = ref<File>(), finallyImage = shallowRef<HTMLCanvasElement>()
+const imageInput = ref<HTMLInputElement>(), finallyImage = shallowRef<HTMLCanvasElement>()
+const showOriginal = ref(false), decoding = ref(false)
+const sliders = [
+  {field: 'brightness', min: .2, max: 2}, {field: 'contrast', min: .2, max: 2},
+  {field: 'saturation', min: 0, max: 2}, {field: 'gamma', min: .2, max: 3},
+] as const
+function chooseImage(event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file) void uploadImage(file)
+}
 const threeD = ref(false), maxZ = ref(60), blocksLoaded = ref(false)
 const result = shallowRef<MapArtResult>()
 const hasImage = computed(() => !!result.value)
@@ -100,16 +114,18 @@ async function refreshImage() {
   cancelWork()
   const run = epoch, source = image_data.value, options = {...exportSettings}
   const relief = threeD.value, maxHeight = maxZ.value
-  const selected = new Set(selectedBlocks.value)
-  const palette: ToolBlock[] = (mapArtData.value ?? []).flatMap(category => category.items
-    .filter(block => selected.has(block.id)).map(block => ({
-      id: block.id.includes(':') ? block.id : 'minecraft:' + block.id, label: materialName(block.id, locale.value), group: category.name,
-      color: block.average_rgb as unknown as RGB, normal: block.normal_rgb as unknown as RGB,
-      low: block.low_rgb as unknown as RGB, high: block.high_rgb as unknown as RGB,
-    })))
   const task = new AbortController(); controller = task
   isProcessing.value = true; progress.value = 0
   try {
+    const {materialName} = await import('../../modules/materials/block_names')
+    if (task.signal.aborted) return
+    const selected = new Set(selectedBlocks.value)
+    const palette: ToolBlock[] = (mapArtData.value ?? []).flatMap(category => category.items
+      .filter(block => selected.has(block.id)).map(block => ({
+        id: block.id.includes(':') ? block.id : 'minecraft:' + block.id, label: materialName(block.id, locale.value), group: category.name,
+        color: block.average_rgb as unknown as RGB, normal: block.normal_rgb as unknown as RGB,
+        low: block.low_rgb as unknown as RGB, high: block.high_rgb as unknown as RGB,
+      })))
     const {width, height} = options
     if (![width, height].every(n => Number.isInteger(n) && n >= 1 && n <= 2048) || width * height > 1024 * 1024) throw new Error($t('desktop.pixelLimit'))
     if (!palette.length) throw new Error($t('desktop.chooseBlocks'))
@@ -137,7 +153,7 @@ async function refreshImage() {
     if (run !== epoch || !active || disposed) return
     const canvas = mapColorCanvas(next)
     if (finallyImage.value) finallyImage.value.width = finallyImage.value.height = 0
-    finallyImage.value = canvas; result.value = next; stale.value = false
+    finallyImage.value = canvas; result.value = next; stale.value = false; showOriginal.value = false
     await nextTick()
     if (run !== epoch || !previewCanvas.value) return
     previewCanvas.value.width = canvas.width; previewCanvas.value.height = canvas.height
@@ -149,21 +165,37 @@ async function refreshImage() {
 async function uploadImage(file?: File) {
   if (!file) { cleanImage(); return }
   cancelWork(); const run = ++uploadEpoch
+  decoding.value = true
   try {
     if (file.size > 64 * 1024 * 1024) throw new Error($t('desktop.imageLimit'))
     const data = await encode_image(file)
     if (run !== uploadEpoch || !active || disposed) { releaseProcessedImage(data); return }
     if (data.width * data.height > 64 * 1024 * 1024) { releaseProcessedImage(data); throw new Error($t('desktop.sourcePixelLimit')) }
     releaseProcessedImage(image_data.value)
-    image_data.value = data; result.value = undefined; resize.value = 1
+    image_data.value = data; result.value = undefined; resize.value = 1; stale.value = false; showOriginal.value = false
+    decoding.value = false
     updateSize()
     await refreshImage()
   } catch (error) { if (run === uploadEpoch && active) toast.error($t('desktop.imageFailed', {error: String(error)}), {timeout: 4000}) }
+  finally { if (run === uploadEpoch) decoding.value = false }
 }
-function updateSize() {
-  if (!image_data.value) return
-  const size = fitAspect(image_data.value.width, image_data.value.height, Math.max(1, image_data.value.width * resize.value), 'width')
-  exportSettings.width = size.width; exportSettings.height = size.height
+function updateSize(scale = resize.value) {
+  if (!image_data.value || !scale) return
+  resize.value = scale
+  Object.assign(exportSettings, fitAspect(image_data.value.width, image_data.value.height, Math.max(1, image_data.value.width * scale), 'width'))
+}
+function setDimension(axis: 'width' | 'height', raw: string | number) {
+  resize.value = null
+  const value = Number(raw)
+  if (!ratioLocked.value || !image_data.value || value <= 0 || !Number.isFinite(value)) {
+    exportSettings[axis] = value
+    return
+  }
+  Object.assign(exportSettings, fitAspect(image_data.value.width, image_data.value.height, value, axis))
+}
+function toggleRatio() {
+  ratioLocked.value = !ratioLocked.value
+  if (ratioLocked.value) setDimension('width', exportSettings.width)
 }
 async function prepareExport() {
   if (!result.value || stale.value) await refreshImage()
@@ -191,7 +223,7 @@ async function exportImage() {
   finally { if (task && imageController === task) { imageController = undefined; exportImageLoading.value = false } }
 }
 function cleanImage() {
-  ++uploadEpoch; cancelWork()
+  ++uploadEpoch; cancelWork(); decoding.value = false; showOriginal.value = false
   releaseProcessedImage(image_data.value); image_data.value = undefined
   result.value = undefined; stale.value = false
   if (finallyImage.value) finallyImage.value.width = finallyImage.value.height = 0
@@ -208,297 +240,107 @@ onMounted(async () => {
 })
 onActivated(() => { active = true })
 onDeactivated(() => {
+  guideOpen.value = false; decoding.value = false
   active = false; ++uploadEpoch; cancelWork(); dialog.value = false; fullscreenDialog.value = false
 })
 onBeforeUnmount(() => { disposed = true; active = false; cleanImage() })
 </script>
 
 <template>
-  <v-row no-gutters class="mx-auto v-theme--custom map-editor-row">
-    <v-col cols="12" md="4" class="pa-4 d-flex flex-column text-medium-emphasis config-column">
-      <div class="config-scroll">
-      <v-row v-if="image_data != undefined">
-        <v-col cols="12" class="image-column" >
-          <v-img
-              :aspect-ratio="16/9"
-              :style="{
-                  backgroundImage: `url(${image_data.objectUrl})`,
-                    backgroundSize: 'cover',
-                    backgroundPosition: 'center',
-                    backgroundAttachment: 'fixed',
-                  }"
-              contain
-              transition="fade-transition"
-              class="image-preview rounded-lg"
-          >
-          </v-img>
-          <v-list density="compact" >
-            <v-list-item>
-              <template #prepend>
-                <v-icon>mdi-file</v-icon>
-              </template>
-              <v-list-item-title>{{$t('mapImage2d.fileName')}}</v-list-item-title>
-              <v-list-item-subtitle>{{ `${image_data.name}.${image_data.ext}` }}</v-list-item-subtitle>
-            </v-list-item>
-
-            <v-list-item>
-              <template #prepend>
-                <v-icon>mdi-arrow-expand</v-icon>
-              </template>
-              <v-list-item-title>{{$t('mapImage2d.resolution')}}</v-list-item-title>
-              <v-list-item-subtitle>{{ `${image_data.width} x ${image_data.height}` }}</v-list-item-subtitle>
-            </v-list-item>
-          </v-list>
-        </v-col>
-        <v-col cols="12" class="d-flex align-center justify-center gap-2" style="padding: 0px !important;">
-          <v-icon color="blue" icon="mdi-arrow-expand" class="mt-1"></v-icon>
-          <v-btn-toggle
-              v-model="resize"
-              color="info"
-              class="d-flex align-center"
-              mandatory
-              @update:model-value="updateSize"
-          >
-            <v-btn :value="1" size="large" class="px-6">
-              <span class="font-weight-bold">1</span>
-            </v-btn>
-            <v-btn :value="1/2" size="large" class="px-6">
-              <span class="font-weight-bold">1/2</span>
-            </v-btn>
-            <v-btn :value="1/4" size="large" class="px-6">
-              <span class="font-weight-bold">1/4</span>
-            </v-btn>
-            <v-btn :value="1/8" size="large" class="px-6">
-              <span class="font-weight-bold">1/8</span>
-            </v-btn>
-          </v-btn-toggle>
-        </v-col>
-        <v-col cols="12" class="d-flex align-center justify-center gap-2" style="padding: 6px !important;">
-          <v-icon color="blue" icon="mdi-rotate-right"  class="mt-1"></v-icon>
-          <v-btn-toggle
-              v-model="exportSettings.targetRotation"
-              color="info"
-              mandatory
-              class="d-flex align-center"
-          >
-            <v-btn :value="0" size="large" class="px-6">
-              <span class="font-weight-bold">0</span>
-            </v-btn>
-            <v-btn :value="90" size="large" class="px-6">
-              <span class="font-weight-bold">90</span>
-            </v-btn>
-            <v-btn :value="180" size="large" class="px-6">
-              <span class="font-weight-bold">180</span>
-            </v-btn>
-            <v-btn :value="270" size="large" class="px-6">
-              <span class="font-weight-bold">270</span>
-            </v-btn>
-          </v-btn-toggle>
-        </v-col>
-      </v-row>
-
-      <div class="flex-grow-0">
-        <v-file-input
-            v-model="mapImg"
-            accept="image/png, image/jpeg, image/bmp, image/jpg"
-            :label="$t('mapImage2d.selectImageFile')"
-            density="compact"
-            prepend-icon="mdi-folder-open"
-            @update:model-value="uploadImage(mapImg)"
-            @click:clear="cleanImage"
-            class="mb-4"
-        ></v-file-input>
-        <v-alert
-            v-if="!mapImg"
-            variant="tonal"
-            color="info"
-            icon="mdi-information"
-            class="mb-4"
-        >
-          {{$t('mapImage2d.uploadImageTip')}}
-        </v-alert>
+  <div class="map-editor-row generator-layout">
+    <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/bmp,image/webp" @change="chooseImage" />
+    <aside class="config-column generator-inspector">
+      <v-btn-toggle v-model="controlPanel" mandatory class="config-tabs">
+        <v-btn value="base">{{ $t('desktop.mapSetup') }}</v-btn>
+        <v-btn value="color">{{ $t('desktop.imageTune') }}</v-btn>
+        <v-btn value="output">{{ $t('desktop.mapStructure') }}</v-btn>
+      </v-btn-toggle>
+      <div class="config-scroll inspector-body" :key="controlPanel">
+        <template v-if="controlPanel === 'base'">
+          <div v-if="image_data" class="source-thumb">
+            <button type="button" :title="$t('mapImage2d.selectImageFile')" @click="imageInput?.click()">
+              <img :src="image_data.objectUrl" alt="" />
+              <span class="ui-truncate"><strong>{{ image_data.file.name }}</strong><br/>{{ image_data.width }} × {{ image_data.height }}</span>
+            </button>
+            <v-btn icon="mdi-close" variant="text" size="small" :aria-label="$t('desktop.close')" @click="cleanImage" />
+          </div>
+          <div class="dimension-inputs">
+            <v-text-field :model-value="exportSettings.width" :label="$t('mapImage2d.exportWidth')" type="number" min="1" :max="exportSettings.maxResolution" hide-details @update:model-value="setDimension('width',$event)"/>
+            <v-btn variant="text" :icon="ratioLocked ? 'mdi-link-variant' : 'mdi-link-variant-off'" size="small" :aria-pressed="ratioLocked" :title="$t('desktop.imageRatio')" :aria-label="$t('desktop.imageRatio')" :disabled="!image_data" :color="ratioLocked ? 'primary' : undefined" @click="toggleRatio"/>
+            <v-text-field :model-value="exportSettings.height" :label="$t('mapImage2d.exportHeight')" type="number" min="1" :max="exportSettings.maxResolution" hide-details @update:model-value="setDimension('height',$event)"/>
+          </div>
+          <div class="transform-row" v-if="image_data">
+            <v-icon icon="mdi-arrow-expand" :title="$t('desktop.imageScale')" />
+            <v-btn-toggle :model-value="resize" :aria-label="$t('desktop.imageScale')" mandatory @update:model-value="updateSize">
+              <v-btn v-for="n in [1,2,4,8]" :key="n" :value="1/n">{{ n === 1 ? '1' : `1/${n}` }}</v-btn>
+            </v-btn-toggle>
+          </div>
+          <div class="transform-row">
+            <v-icon icon="mdi-rotate-right" :title="$t('desktop.imageRotation')"/>
+            <v-btn-toggle v-model="exportSettings.targetRotation" :aria-label="$t('desktop.imageRotation')" mandatory>
+              <v-btn v-for="n in [0,90,180,270]" :value="n" :key="n">{{ n }}°</v-btn>
+            </v-btn-toggle>
+          </div>
+          <ToolPalettePicker v-if="blocksLoaded" v-model="selectedBlocks"/>
+        </template>
+        <template v-else-if="controlPanel === 'color'">
+          <v-select v-model="exportSettings.matchMode" hide-details :items="[{title:$t('desktop.rgb'),value:'rgb'},{title:$t('desktop.weighted'),value:'weighted'},{title:'Redmean',value:'redmean'},{title:$t('desktop.oklab'),value:'oklab'}]" :label="$t('desktop.matchMode')"/>
+          <v-select v-model="exportSettings.ditherMode" hide-details :items="[{title:'Floyd-Steinberg',value:'floyd'},{title:'Atkinson',value:'atkinson'},{title:$t('desktop.ordered'),value:'ordered'},{title:$t('desktop.noDither'),value:'none'}]" :label="$t('desktop.ditherMode')"/>
+          <v-slider v-for="s in sliders" :key="s.field" v-model="exportSettings[s.field]" :min="s.min" :max="s.max" :step=".05" :label="s.field==='gamma' ? 'Gamma' : $t(`desktop.${s.field}`)" hide-details color="primary">
+            <template #append>{{ exportSettings[s.field].toFixed(2) }}</template>
+          </v-slider>
+          <v-divider/>
+          <v-slider v-model="exportSettings.adaptiveThreshold" :min="0" :max="1" :step=".05" :label="$t('desktop.adaptive')" hide-details color="primary"><template #append>{{ exportSettings.adaptiveThreshold.toFixed(2) }}</template></v-slider>
+          <v-slider v-model="exportSettings.alphaThreshold" :min="0" :max="255" :step="1" :label="$t('desktop.alphaThreshold')" hide-details color="primary"><template #append>{{ exportSettings.alphaThreshold }}</template></v-slider>
+        </template>
+        <template v-else>
+          <v-select v-model="exportSettings.axios" hide-details :items="[{title:$t('desktop.horizontal'),value:'y'},{title:$t('desktop.verticalXY'),value:'z'},{title:$t('desktop.verticalZY'),value:'x'}]" :label="$t('desktop.orientation')"/>
+          <v-switch v-model="threeD" :label="$t('desktop.relief')" hide-details/>
+          <v-number-input v-if="threeD" v-model="maxZ" :min="1" :max="256" :label="$t('desktop.maxHeight')" :precision="0" hide-details/>
+          <v-divider/>
+          <v-switch v-model="exportSettings.backing" :label="$t('desktop.backing')" hide-details/>
+          <v-select v-model="exportSettings.supportBlock" hide-details :items="[{title:$t('desktop.stone'),value:'minecraft:stone'},{title:$t('desktop.glass'),value:'minecraft:glass'},{title:$t('desktop.scaffolding'),value:'minecraft:scaffolding'}]" :label="$t('desktop.supportMaterial')"/>
+          <v-switch v-if="exportSettings.supportBlock === 'minecraft:scaffolding' && exportSettings.axios === 'y'" v-model="exportSettings.support" :label="$t('desktop.supportGround')" hide-details/>
+          <p class="ui-muted">{{ $t('desktop.mapNote') }}</p>
+        </template>
       </div>
-
-      <div class="flex-grow-1 overflow-y-auto">
-        <v-text-field
-            v-model.number="exportSettings.width"
-            :label="$t('mapImage2d.exportWidth')"
-            type="number"
-            min="16"
-            :max="exportSettings.maxResolution"
-            step="16"
-            :hint="$t('mapImage2d.suggestSameRatio')"
-            persistent-hint
-            density="compact"
-            class="mb-2"
-        >
-        </v-text-field>
-
-        <v-text-field
-            v-model.number="exportSettings.height"
-            :label="$t('mapImage2d.exportHeight')"
-            type="number"
-            min="16"
-            :max="exportSettings.maxResolution"
-            step="16"
-            :hint="$t('mapImage2d.suggestSameRatio')"
-            persistent-hint
-            density="compact"
-            class="mb-4"
-        >
-        </v-text-field>
-
-        <v-select v-model="exportSettings.ditherMode" :items="[{title:'Floyd-Steinberg',value:'floyd'},{title:'Atkinson',value:'atkinson'},{title:$t('desktop.ordered'),value:'ordered'},{title:$t('desktop.noDither'),value:'none'}]" :label="$t('desktop.ditherMode')" density="compact"/>
-        <v-slider v-model="exportSettings.adaptiveThreshold" :min="0" :max="1" :step="0.05" :label="$t('desktop.adaptive')" thumb-label/>
-        <v-slider v-model="exportSettings.alphaThreshold" :min="0" :max="255" :step="1" :label="$t('desktop.alphaThreshold')" thumb-label/>
-        <v-switch v-model="threeD" :label="$t('desktop.relief')" color="info" density="compact" hide-details/>
-        <v-number-input v-model="maxZ" :min="1" :max="256" :disabled="!threeD" :label="$t('desktop.maxHeight')" :precision="0" density="compact"/>
-        <v-select v-model="exportSettings.axios" :items="[{title:$t('desktop.horizontal'),value:'y'},{title:$t('desktop.verticalXY'),value:'z'},{title:$t('desktop.verticalZY'),value:'x'}]" :label="$t('desktop.orientation')" density="compact"/>
-        <v-switch v-model="exportSettings.backing" :label="$t('desktop.backing')" color="info" density="compact" hide-details/>
-        <v-select v-model="exportSettings.supportBlock"
-          :items="[{title:$t('desktop.stone'),value:'minecraft:stone'},{title:$t('desktop.glass'),value:'minecraft:glass'},{title:$t('desktop.scaffolding'),value:'minecraft:scaffolding'}]" :label="$t('desktop.supportMaterial')" density="compact"/>
-        <v-switch v-model="exportSettings.support" :label="$t('desktop.supportGround')" :disabled="exportSettings.supportBlock !== 'minecraft:scaffolding' || exportSettings.axios !== 'y'" color="info" density="compact" hide-details/>
-        <p class="text-caption mb-3">{{ $t('desktop.mapNote') }}</p>
-        <v-select
-          v-model="exportSettings.matchMode"
-          :items="[
-            { title: $t('desktop.rgb'), value: 'rgb' },
-            { title: $t('desktop.weighted'), value: 'weighted' },
-            { title: 'Redmean', value: 'redmean' },
-            { title: $t('desktop.oklab'), value: 'oklab' }
-          ]"
-          :label="$t('desktop.matchMode')"
-          density="compact"
-          class="mb-2"
-        ></v-select>
-
-        <v-slider
-          v-model="exportSettings.brightness"
-          :min="0.2"
-          :max="2"
-          :step="0.05"
-          thumb-label
-          :label="$t('desktop.brightness')"
-          color="info"
-          class="mb-1"
-        ></v-slider>
-
-        <v-slider
-          v-model="exportSettings.contrast"
-          :min="0.2"
-          :max="2"
-          :step="0.05"
-          thumb-label
-          :label="$t('desktop.contrast')"
-          color="info"
-          class="mb-1"
-        ></v-slider>
-
-        <v-slider
-          v-model="exportSettings.saturation"
-          :min="0"
-          :max="2"
-          :step="0.05"
-          thumb-label
-          :label="$t('desktop.saturation')"
-          color="info"
-          class="mb-1"
-        ></v-slider>
-
-        <v-slider
-          v-model="exportSettings.gamma"
-          :min="0.2"
-          :max="3"
-          :step="0.05"
-          thumb-label
-          label="Gamma"
-          color="info"
-          class="mb-1"
-        ></v-slider>
+      <div class="inspector-footer">
+        <v-btn variant="outlined" prepend-icon="mdi-refresh" :disabled="!image_data || decoding || isProcessing" @click="refreshImage">{{ $t('mapImage2d.refresh') }}</v-btn>
+        <v-btn variant="flat" color="primary" prepend-icon="mdi-download-outline" :disabled="!image_data || decoding || isProcessing" @click="dialog = true">{{ $t('mapImage2d.exportSchematic') }}</v-btn>
       </div>
-      <v-btn
-          variant="outlined"
-          block
-          color="blue"
-          @click="refreshImage"
-          :disabled="!image_data || isProcessing"
-      >
-        <v-icon left>mdi-refresh</v-icon>
-  {{$t('mapImage2d.refresh')}}
-      </v-btn>
-
-      <v-btn
-          :disabled="!image_data || isProcessing"
-          variant="outlined"
-          block
-          color="green"
-          @click="dialog = true;"
-      >
-        <v-icon left>mdi-download</v-icon>
-  {{$t('mapImage2d.exportSchematic')}}
-      </v-btn>
-      <v-btn
-          :disabled="!image_data || isProcessing"
-          variant="outlined"
-          block
-          color="green"
-          :loading="exportImageLoading"
-          @click="exportImage"
-      >
-        <v-icon left>mdi-download</v-icon>
-  {{$t('mapImage2d.exportImage')}}
-      </v-btn>
-      <ToolPalettePicker v-if="blocksLoaded" v-model="selectedBlocks"/>
+    </aside>
+    <section class="preview-column generator-stage">
+      <div class="generator-bar" v-if="image_data">
+        <v-btn-toggle v-model="showOriginal" mandatory>
+          <v-btn :value="true">{{ $t('desktop.imageOriginal') }}</v-btn>
+          <v-btn :value="false" :disabled="!result">{{ $t('desktop.mapResult') }}</v-btn>
+        </v-btn-toggle>
+        <v-spacer />
+        <v-btn :disabled="isProcessing || decoding" variant="text" prepend-icon="mdi-image-edit-outline" @click="imageInput?.click()">{{ $t('mapImage2d.selectImageFile') }}</v-btn>
+        <v-btn :disabled="isProcessing || decoding" :loading="exportImageLoading" variant="outlined" prepend-icon="mdi-image-multiple-outline" @click="exportImage">{{ $t('mapImage2d.exportImage') }}</v-btn>
       </div>
-
-    </v-col>
-
-    <v-col cols="12" md="8" class="pa-4 d-flex flex-column preview-column">
-      <div class="preview-scroll">
-        <v-alert v-if="stale" type="warning" density="compact" variant="tonal" class="mb-2">{{ $t('desktop.mapStale') }}</v-alert>
-        <div v-if="result" class="text-caption mb-2">{{ $t('desktop.mapSummary', {size: [result.width, result.height].join(' × '), count: result.structure.blockCount.toLocaleString(), dimensions: result.structure.size.join(' × ')}) }}</div>
-      <div class="preview-container elevation-3 rounded-lg">
-        <div v-if="isProcessing" class="processing-overlay">
-          <v-progress-circular
-              indeterminate
-              size="64"
-              color="info"
-          ></v-progress-circular>
-          <div class="text-caption mt-2">{{ $t('mapImage2d.processingImage') }} {{ progress }}%</div><v-btn @click="cancelWork" variant="text">{{ $t('desktop.cancelGeneration') }}</v-btn>
+      <div class="preview-container ui-board">
+        <div v-if="isProcessing || decoding" class="processing-overlay" role="status">
+          <v-progress-circular indeterminate size="38" color="primary"/>
+          <span>{{ $t('mapImage2d.processingImage') }} {{ isProcessing ? `${progress}%` : '' }}</span>
+          <v-btn v-if="isProcessing" variant="outlined" @click="cancelWork">{{ $t('desktop.cancelGeneration') }}</v-btn>
         </div>
-
-        <div class="preview-content">
-          <v-btn
-              v-if="hasImage"
-              size="small"
-              variant="tonal"
-              color="info"
-              class="fullscreen-btn"
-              @click="openFullscreen"
-          >{{ $t('desktop.fullscreen') }}</v-btn>
-          <canvas
-              ref="previewCanvas"
-              class="pixel-canvas"
-              :style="{
-              opacity: isProcessing ? 0.5 : 1,
-              cursor: isProcessing ? 'wait' : 'default'
-        }"
-          ></canvas>
-        </div>
-
-        <div v-if="!hasImage"  class="d-flex align-center justify-center">
-          <v-alert
-              variant="tonal"
-              color="grey"
-              icon="mdi-image-off-outline"
-              :text="$t('mapImage2d.waitingForImage')"
-          ></v-alert>
-        </div>
+        <button v-if="!image_data" class="generator-upload" type="button" @click="imageInput?.click()">
+          <v-icon icon="mdi-image-plus-outline" size="40" />
+          <strong>{{ $t('mapImage2d.selectImageFile') }}</strong>
+          <span>PNG · JPEG · BMP · WebP</span>
+        </button>
+        <img v-if="image_data && (showOriginal || !hasImage)" :src="image_data.objectUrl" :alt="image_data.file.name" class="source-image" decoding="async" />
+        <canvas v-show="hasImage && !showOriginal" ref="previewCanvas" class="pixel-canvas" :aria-label="$t('desktop.mapResult')"/>
+        <v-btn v-if="hasImage && !showOriginal" icon="mdi-fullscreen" size="small" variant="flat" class="fullscreen-btn" :title="$t('desktop.fullscreen')" :aria-label="$t('desktop.fullscreen')" @click="openFullscreen"/>
       </div>
+      <div v-if="result" class="generator-status">
+        <span v-if="stale" role="status" class="text-warning">{{ $t('desktop.mapStale') }}</span>
+        <span v-else>{{ $t('desktop.mapSummary', {size: [result.width, result.height].join(' × '), count: result.structure.blockCount.toLocaleString(), dimensions: result.structure.size.join(' × ')}) }}</span>
+        <v-btn class="build-guide-btn" color="primary" variant="tonal" prepend-icon="mdi-grid" :disabled="stale || isProcessing || decoding" @click="guideOpen = true">{{ $t('desktop.buildGuide') }}</v-btn>
       </div>
-
-    </v-col>
-  </v-row>
+    </section>
+  </div>
   <v-dialog v-model="fullscreenDialog" fullscreen>
     <v-card class="fullscreen-card">
       <v-toolbar density="compact">
@@ -524,78 +366,27 @@ onBeforeUnmount(() => { disposed = true; active = false; cleanImage() })
     </v-card>
   </v-dialog>
   <GeneratedBlueprintExport v-if="dialog" :prepare="prepareExport" @close="cancelWork(); dialog = false"/>
+  <MapBuildGuide v-if="guideOpen && result && !stale" :result="result" :name="image_data?.name || 'map-art'" @close="guideOpen = false"/>
 </template>
 <style scoped>
-.map-editor-row {
-  color: rgb(var(--v-theme-on-surface));
-  height: calc(100vh - 64px);
+.config-scroll .v-slider { margin: 0; }
+.config-scroll .v-slider :deep(.v-input__append) { min-width: 33px; font-size: .85rem; }
+.dimension-inputs { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 4px; align-items: center; }
+.transform-row, .source-thumb, .source-thumb button { display: flex; gap: 12px; align-items: center; min-width: 0; }
+.transform-row .v-icon { color: var(--ui-muted); font-size: 19px; }
+@media (max-height: 680px) {
+  .generator-inspector .config-scroll { gap: 12px; padding-block: 14px; }
+  .config-scroll :deep(.v-slider .v-input__control) { min-height: 29px; }
 }
-
-.config-column,
-.preview-column {
-  height: 100%;
-  overflow: hidden;
-}
-
-.config-scroll,
-.preview-scroll {
-  height: 100%;
-  overflow-y: auto;
-}
-
-.block-selector-card {
-  contain: layout paint;
-}
-
-.block-selector-card :deep(.v-list) {
-  contain: content;
-}
-
-.block-item {
-  content-visibility: auto;
-  contain-intrinsic-size: 64px;
-}
-
-.preview-container {
-  display: block;
-  position: relative;
-  min-height: 70vh;
-  background: repeating-conic-gradient(#f5f5f5 0% 25%, white 0% 50%) 50% / 20px 20px;
-}
-
-.preview-content {
-  position: relative;
-}
-
-.fullscreen-btn {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 3;
-}
-
-.processing-overlay {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  background: rgba(255, 255, 255, 0.8);
-  z-index: 2;
-}
-
-.pixel-canvas {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
-  transition: opacity 0.3s ease;
-}
+.transform-row .v-btn-toggle, .source-thumb button:first-child { flex: 1; }
+.source-thumb button { text-align: start; font-size: .86rem; color: var(--ui-muted); }
+.source-thumb strong { color: var(--ui-ink); }
+.source-thumb img { width: 48px; height: 48px; object-fit: contain; background: var(--ui-soft); border-radius: 8px; }
+.preview-container { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; }
+.source-image, .pixel-canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; padding: var(--ui-gap); }
+.pixel-canvas { image-rendering: pixelated; }
+.fullscreen-btn { position: absolute; right: 16px; top: 16px; border: 1px solid var(--ui-line); }
+.processing-overlay { position: absolute; z-index: 2; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; background: rgba(var(--v-theme-surface), .86); }
 
 .fullscreen-card {
   height: 100%;

@@ -1,434 +1,292 @@
 <script setup lang="ts">
-import bgImg from '../static/img/bg.jpg'
-import createImg from '../static/img/create.jpg'
-import lmImg from '../static/img/Litematica.jpg'
-import weImg from '../static/img/wordEdit.png'
-import beImg from '../static/img/grass_block.png'
-import {onActivated, onBeforeUnmount, onDeactivated, onMounted, ref} from "vue";
-import {onBeforeRouteLeave} from 'vue-router'
-import {
-  files,
-  handleUpload,
-  progressTimer,
-  progressValue,
-  uploadError,
-  uploadStatus
-} from "../modules/upload_schematic.ts";
-import {userData} from "../modules/user_data.ts";
-import {mcsConnected, mcsSaved, mcsStatus, mcsStatusLabel, mcsBlueprintCount, mcsConnectionDialog} from '../modules/web_schematic/mcs_api';
-import {useRouter} from 'vue-router';
-import {navigationGuard} from "../modules/navigation.ts";
-import {createTimeManager} from '../modules/time_data.ts'
-import { useI18n } from 'vue-i18n';
+import {computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch} from 'vue'
+import {useDisplay} from 'vuetify'
+import {useRouter} from 'vue-router'
+import {useI18n} from 'vue-i18n'
+import dayjs from 'dayjs'
+import BlueprintImporter from '../units/schematics/BlueprintImporter.vue'
+import {blueprintFormats, localFormat} from '../modules/blueprint_formats'
+import FormatIcon from '../units/schematics/FormatIcon.vue'
+import {fetchSchematics, type SchematicsData} from '../modules/schematics_data'
+import {localSchematicsRefreshVersion, uploadStatus} from '../modules/upload_schematic'
+import {openBlueprint} from '../modules/open_blueprint'
+import {schematic_id} from '../modules/tools_data'
+import {mcsBlueprintCount, mcsConnected} from '../modules/web_schematic/mcs_api'
 
-const { t } = useI18n()
+const {t} = useI18n()
 const router = useRouter()
-const openSiteLibrary = (collection = 'public') => router.push({name: 'schematic', query: {source: 'web', collection}})
-const timeManager = createTimeManager(false)
-const timeComponent = timeManager.useInComponent()
-const {
-  currentDate,
-  hours,
-  minutes,
-  seconds,
-  isNewSecond,
-} = timeComponent
-timeComponent.setup()
-const isDragging = ref(false);
-const onDragOver = async (e: any) => {
-  e.preventDefault();
-  isDragging.value = true;
-  if (e.dataTransfer) {
-    e.dataTransfer.dropEffect = 'copy';
+const scope = ref<'local' | 'web'>('web')
+const keyword = ref('')
+const searchBox = ref<HTMLInputElement>()
+function focusSearch(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.altKey || event.isComposing || document.querySelector('.v-dialog.v-overlay--active')) return
+  const command = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k'
+  if (!command && (event.key !== '/' || (event.target as HTMLElement)?.closest('input, textarea, select, [contenteditable]'))) return
+  event.preventDefault()
+  searchBox.value?.focus()
+  searchBox.value?.select()
+}
+const recent = shallowRef<SchematicsData[]>([])
+const {height} = useDisplay()
+const recentLimit = 10
+// Fit more recent files on taller displays without refetching on resize.
+const rowCount = computed(() => Math.max(5, Math.floor((height.value - 300) / 64)))
+const visibleRecent = computed(() => recent.value.slice(0, rowCount.value))
+const count = ref<number>()
+const failed = ref(false)
+const quickTools = [
+  {tool: 'img', label: 'mapArt', icon: 'mdi-image-outline', tone: 'green'},
+  {tool: 'model', label: 'ModelToSchem', icon: 'mdi-cube-outline', tone: 'blue'},
+  {tool: 'batch', label: 'batchConvert', icon: 'mdi-swap-horizontal', tone: 'orange'},
+  {tool: 'preview', label: 'threeD', icon: 'mdi-cube-scan', tone: 'purple'},
+]
+
+function openTool(tool: string) {
+  if (tool !== 'preview') return router.push({name: 'others', query: {tool}})
+  if (schematic_id.value) return openBlueprint(router, schematic_id.value, 'threeD')
+  return router.push({name: 'schematic', query: {source: 'local', tab: 'threeD'}})
+}
+
+function search(format?: string) {
+  void router.push({name: 'schematic', query: {
+    source: scope.value, q: keyword.value.trim(), format,
+    collection: scope.value === 'web' ? 'public' : undefined,
+  }})
+}
+function browse(collection = 'public') {
+  void router.push({name: 'schematic', query: {source: 'web', collection}})
+}
+function openLocal() {
+  void router.push({name: 'schematic', query: {source: 'local', q: ''}})
+}
+
+let visible = false
+let revision = 0
+async function loadRecent() {
+  if (!visible || uploadStatus.value === 'uploading') return
+  const request = ++revision
+  failed.value = false
+  try {
+    const result = await fetchSchematics({page_size: recentLimit, sort_by: 'updated_at'})
+    if (request !== revision) return
+    recent.value = result.data
+    count.value = result.total
+  } catch {
+    if (request === revision) failed.value = true
   }
 }
-
-const onDragLeave = async (e: any) => {
-  e.preventDefault();
-  isDragging.value = false;
+function activate() {
+  if (visible) return
+  visible = true
+  window.addEventListener('keydown', focusSearch)
+  void loadRecent()
 }
-
-const onDrop = async (e: any) => {
-  e.preventDefault();
-  isDragging.value = false;
-  const files_load = e.dataTransfer.files;
-  if (files_load.length === 0) return;
-  files.value = Array.from(files_load);
-  console.log(files);
-  await handleUpload(-1);
-}
-// Pause the cached home page's clock while another page is active.
-onMounted(() => {
-  timeManager.start()
+function deactivate() { visible = false; revision++; window.removeEventListener('keydown', focusSearch) }
+onMounted(activate)
+onActivated(activate)
+onDeactivated(deactivate)
+onBeforeUnmount(deactivate)
+watch([localSchematicsRefreshVersion, uploadStatus], ([, status]) => {
+  if (status !== 'uploading' && status !== 'idle') void loadRecent()
+  else if (status === 'idle' && visible && count.value === undefined) void loadRecent()
 })
-
-onActivated(() => {
-  timeManager.start()
-})
-
-onDeactivated(() => {
-  timeManager.stop()
-})
-
-onBeforeUnmount(() => {
-  if (progressTimer.value) {
-    window.clearInterval(progressTimer.value)
-  }
-})
-onBeforeRouteLeave(navigationGuard)
 </script>
 
 <template>
-  <div class="page-view">
-  <v-row no-gutters class="mb-4 animate-row"
-  >
-    <v-col>
-      <v-card
-          class="mx-auto v-theme--custom text-primary"
-          elevation="2"
-      >
-        <v-toolbar density="compact" class="bg-surface-container pa-3">
-          <v-toolbar-title>
-            <v-icon icon="mdi-tools" class="mr-2 text-medium-emphasis"></v-icon>
-            <span class="text-h6 text-medium-emphasis">{{ t('home.title') }}</span>
-          </v-toolbar-title>
-        </v-toolbar>
-
-        <v-card-text class="py-4">
-          <v-row class="mb-4" dense>
-            <v-col cols="2">
-              <div class="d-flex align-center">
-                <v-icon icon="mdi-folder-multiple" color="deep-purple" class="mr-2"></v-icon>
-                <div>
-                  <div class="text-caption text-grey text-medium-emphasis">{{ t('home.stats.localSchematics') }}</div>
-                  <div class="text-h4 text-grey-darken-3 text-medium-emphasis">{{ userData?.schematics ?? 0 }}</div>
-                </div>
-              </div>
-            </v-col>
-
-            <v-col cols="2">
-              <div class="d-flex align-center">
-                <v-icon icon="mdi-cloud-upload" size="28" color="teal" class="mr-2"></v-icon>
-                <div>
-                  <div class="text-caption text-grey text-medium-emphasis">{{ t('home.stats.cloudSchematics') }}</div>
-                  <div class="text-h4 text-grey-darken-3 text-medium-emphasis">{{ mcsBlueprintCount ?? '—' }}</div>
-                </div>
-              </div>
-            </v-col>
-            <v-col cols="3">
-
-            </v-col>
-            <v-col cols="5">
-              <v-row class="mb-4 justify-md-end" dense>
-                <v-col cols="6" md="4">
-                  <button class="d-flex align-start text-left" aria-label="蓝图站账户与连接" @click="mcsConnectionDialog = true">
-                    <v-avatar size="56" class="mr-3">
-                      <v-icon size="45" :color="mcsConnected ? 'info' : undefined" icon="mdi-account-circle-outline" />
-                    </v-avatar>
-                    <div>
-                      <div class="text-caption text-grey-darken-1 text-medium-emphasis mb-1">
-                        <v-icon small left>mdi-login</v-icon>
-                        {{ mcsConnected ? t('home.stats.welcome') : '连接蓝图站' }}
-                      </div>
-                      <div class="text-h6 font-weight-medium text-info">
-                        {{ mcsSaved ? '站点账户' : '离线使用' }}
-                      </div>
-                    </div>
-                  </button>
-                </v-col>
-
-                <v-col cols="6" md="4">
-                  <div class="d-flex align-center justify-end">
-                    <v-icon
-                        color="teal"
-                        size="26"
-                        class="mr-2 animate-icon"
-                        :class="{ 'icon-pulse': isNewSecond }"
-                    >
-                      mdi-clock-outline
-                    </v-icon>
-                    <div class="text-right">
-                      <div class="text-h5 font-weight-bold text-teal-darken-2 time-digits">
-                        <transition name="digit" mode="out-in">
-                          <span :key="hours" class="time-part">{{ hours }}</span>
-                        </transition>
-                        <span class="time-colon">:</span>
-
-                        <transition name="digit" mode="out-in">
-                          <span :key="minutes" class="time-part">{{ minutes }}</span>
-                        </transition>
-                        <span class="time-colon">:</span>
-
-                        <transition name="digit" mode="out-in">
-                          <span :key="seconds" class="time-part">{{ seconds }}</span>
-                        </transition>
-
-                        <span class="text-body-2 ml-1">24H</span>
-                      </div>
-
-                      <transition name="fade-slide">
-                        <div
-                            :key="currentDate"
-                            class="text-caption text-grey-darken-1 date-display"
-                        >
-                          <v-icon x-small>mdi-calendar</v-icon>
-                          {{ currentDate }}
-                        </div>
-                      </transition>
-                    </div>
-                  </div>
-                </v-col>
-              </v-row>
-            </v-col>
-          </v-row>
-          <div class="site-connection-strip">
-            <v-icon :icon="mcsStatus === 'connected' ? 'mdi-cloud-check-outline' : 'mdi-cloud-outline'" color="info" size="30" />
-            <div class="flex-grow-1">
-              <div class="font-weight-medium">MCS 蓝图站 <span class="text-caption text-medium-emphasis ml-2">{{ mcsStatusLabel }}</span></div>
-            </div>
-            <v-btn variant="text" size="small" @click="openSiteLibrary()">浏览蓝图站</v-btn>
-            <v-btn v-if="mcsConnected" variant="tonal" color="info" size="small" @click="openSiteLibrary('mine')">我的蓝图</v-btn>
-            <v-btn v-if="mcsConnected" variant="text" size="small" @click="openSiteLibrary('favourites')">我的收藏</v-btn>
-            <v-btn variant="tonal" color="info" size="small" @click="mcsConnectionDialog = true">{{ mcsSaved ? '管理连接' : '连接账户' }}</v-btn>
+  <BlueprintImporter v-slot="{pick, pickFolder, busy}" class="page-view home-view">
+    <header class="workspace-header">
+      <h1>{{ t('desktop.workspace') }}</h1>
+      <div class="workspace-actions">
+        <template v-if="mcsConnected">
+          <v-btn variant="text" prepend-icon="mdi-star-outline" @click="browse('favourites')">{{ t('desktop.favourites') }}</v-btn>
+          <v-btn variant="text" @click="browse('mine')">{{ t('desktop.myBlueprints') }} {{ mcsBlueprintCount }}</v-btn>
+        </template>
+        <v-btn variant="outlined" prepend-icon="mdi-compass-outline" @click="browse()">{{ t('desktop.browseSite') }}</v-btn>
+        <v-btn variant="flat" color="primary" prepend-icon="mdi-plus" :loading="busy" @click="pick">{{ t('desktop.importBlueprint') }}</v-btn>
+      </div>
+    </header>
+    <div class="home-content">
+      <section class="search-panel" :aria-label="t('desktop.explore')">
+        <div class="section-heading">
+          <h2>{{ t('desktop.explore') }}</h2>
+          <div class="search-scope" role="group" :aria-label="t('schematics.source')">
+            <button type="button" :aria-pressed="scope === 'web'" @click="scope = 'web'">
+              <v-icon icon="mdi-earth" size="17" />{{ t('desktop.site') }}
+            </button>
+            <button type="button" :aria-pressed="scope === 'local'" @click="scope = 'local'">
+              <v-icon icon="mdi-folder-outline" size="17" />{{ t('schematics.local') }}
+            </button>
           </div>
-        </v-card-text>
-      </v-card>
-    </v-col>
-  </v-row>
-  <v-row
-      class="animate-row"
-      style="height: 500px"
-  >
-    <v-col cols="8" class="h-100">
-      <v-card class="
-      d-flex
-      v-theme--custom text-primary
-      flex-column
-      h-100"
-              elevation="2"
-              @dragover.prevent="onDragOver"
-              @dragleave="onDragLeave"
-              @drop.prevent="onDrop"
-
-      >
-        <v-card-title class="text-h6 bg-surface-container">
-          <v-icon icon="mdi-cloud-upload" class="mr-2"></v-icon>
-          {{ t('home.upload.title') }}
-        </v-card-title>
-
-        <v-card-text class="upload-area pa-8" :class="{ 'drag-active': isDragging }">
-          <div class="text-center mb-4">
-            <v-icon
-                icon="mdi-cloud-upload"
-                size="80"
-                class="mb-2 text-medium-emphasis"
-            ></v-icon>
-            <div class="text-h6 text-medium-emphasis">{{ t('home.upload.dragDrop') }}</div>
-            <div class="text-caption text-medium-emphasis mt-1">
-              {{ t('home.upload.supportedFormats') }}
-            </div>
+        </div>
+        <form role="search" class="home-search" @submit.prevent="search()">
+          <v-icon icon="mdi-magnify" size="22" />
+          <input ref="searchBox" v-model="keyword" type="search" :aria-label="t('desktop.search')" aria-keyshortcuts="Control+k Meta+k /"
+                 :placeholder="t(scope === 'web' ? 'desktop.siteSearch' : 'desktop.localSearch')" />
+          <kbd aria-hidden="true" v-if="!keyword">/</kbd>
+          <button type="submit">{{ t('desktop.search') }}<v-icon icon="mdi-arrow-right" size="18" /></button>
+        </form>
+        <div class="format-links" role="group" :aria-label="t('desktop.webFormat')">
+          <button v-for="type in blueprintFormats" :key="type.id" type="button" :title="type.title" @click="search(type.source)">.{{ type.extension }}</button>
+        </div>
+      </section>
+      <section class="recent-panel">
+        <div class="section-heading">
+          <h2>{{ t('desktop.recentUpdates') }}</h2>
+          <button class="link" type="button" @click="openLocal">{{ t('schematics.local') }} <span v-if="count != null">{{ count }}</span><v-icon icon="mdi-chevron-right" size="18"/></button>
+        </div>
+        <div v-if="failed" class="empty-recent"><v-btn variant="tonal" @click="loadRecent">{{ t('desktop.retry') }}</v-btn></div>
+        <div v-else-if="!recent.length" class="empty-recent">
+          <v-progress-circular v-if="count == null" indeterminate size="28" />
+          <template v-else>
+            <v-icon icon="mdi-folder-open-outline" size="48" />
+            {{ t('desktop.emptyLibrary') }}
+            <v-btn prepend-icon="mdi-earth" variant="tonal" color="primary" @click="browse()">{{ t('desktop.browseSite') }}</v-btn>
+          </template>
+        </div>
+        <div v-else class="recent-list">
+          <div class="recent-head" aria-hidden="true">
+            <span>{{ t('toolsSchematic.name') }}</span>
+            <span>{{ t('desktop.webFormat') }}</span>
+            <span class="version">{{ t('toolsSchematic.gameVersion') }}</span>
+            <span class="date">{{ t('toolsSchematic.updatedAt') }}</span>
           </div>
-
-          <div class="upload-container">
-            <v-file-input
-                :aria-disabled="isDragging"
-                v-model="files"
-                class="custom-file-input"
-                variant="solo-filled"
-                color="info"
-                bg-color="grey-lighten-3"
-                :label="t('home.upload.selectFile')"
-                multiple
-                accept=".nbt, .json, .schem, .schematic, .litematic, .mcstructure"
-                :max-file-size="100 * 1024 * 1024"
-                :loading="uploadStatus === 'uploading'"
-                :error-messages="uploadError"
-                :disabled="uploadStatus === 'uploading'"
-                @update:model-value="handleUpload(-1)"
-            >
-            </v-file-input>
-
-            <v-alert
-                v-if="uploadStatus === 'success'"
-                type="success"
-                variant="tonal"
-                class="mt-2"
-            >
-              <template #prepend>
-                <v-icon icon="mdi-check-circle" class="mr-2"></v-icon>
-              </template>
-
-              <div class="d-flex align-center">
-                <span class="mr-2">{{ t('home.upload.uploadSuccess', { count: files.length }) }}</span>
-                <v-spacer></v-spacer>
-                <v-btn
-                    icon
-                    variant="text"
-                    size="x-small"
-                    @click="uploadStatus = 'idle'"
-                >
-                  <v-icon>mdi-close</v-icon>
-                </v-btn>
-              </div>
-
-              <v-progress-linear
-                  :model-value="progressValue"
-                  color="success"
-                  height="8"
-                  class="mt-2"
-                  stream
-                  rounded
-              >
-                <template #default>
-                  <span class="text-caption">{{ Math.ceil(progressValue) }}%</span>
-                </template>
-              </v-progress-linear>
-            </v-alert>
-
-            <v-alert
-                v-if="uploadStatus === 'error'"
-                type="error"
-                variant="tonal"
-                class="mt-2"
-            >
-              <template #prepend>
-                <v-icon icon="mdi-check-circle" class="mr-2"></v-icon>
-              </template>
-
-              <div class="d-flex align-center">
-                <span class="mr-2">{{ t('home.upload.uploadError', { error: uploadError }) }}</span>
-                <v-spacer></v-spacer>
-                <v-btn
-                    icon
-                    variant="text"
-                    size="x-small"
-                    @click="uploadStatus = 'idle'"
-                >
-                  <v-icon>mdi-close</v-icon>
-                </v-btn>
-              </div>
-
-              <v-progress-linear
-                  :model-value="progressValue"
-                  color="error"
-                  height="8"
-                  class="mt-2"
-                  stream
-                  rounded
-              >
-                <template #default>
-                  <span class="text-caption">{{ Math.ceil(progressValue) }}%</span>
-                </template>
-              </v-progress-linear>
-            </v-alert>
+          <div v-for="bp in visibleRecent" :key="bp.id" class="recent-row">
+            <button type="button" class="recent-open" :title="bp.name" @click="openBlueprint(router, bp.id)">
+              <span class="name">
+                <FormatIcon :type="bp.schematic_type" :size="34"/>
+                <strong class="ui-truncate">{{ bp.name }}</strong>
+                <span class="row-meta">#{{ bp.id }}</span>
+              </span>
+              <span class="row-meta ui-truncate">{{ localFormat(bp.schematic_type)?.title ?? t('desktop.unknown') }}</span>
+              <span class="row-meta version ui-truncate">{{ bp.game_version || '—' }}</span>
+              <time class="row-meta date">{{ bp.updated_at && dayjs(bp.updated_at).isValid() ? dayjs(bp.updated_at).format('MM/DD HH:mm') : '—' }}</time>
+            </button>
+            <v-btn variant="text" icon="mdi-cube-scan" size="small" :title="t('tools.tabs.threeD')" :aria-label="`${t('tools.tabs.threeD')} · ${bp.name}`" @click="openBlueprint(router, bp.id, 'threeD')" />
           </div>
-        </v-card-text>
-      </v-card>
-    </v-col>
-
-    <v-col cols="4" class="h-100">
-      <v-card class="
-      h-100
-      v-theme--custom text-primary "
-              elevation="2">
-        <v-card-title class="text-h6 bg-surface-container">
-          <v-icon icon="mdi-format-list-checks" class="mr-2"></v-icon>
-          {{ t('home.supportedTypes.title') }}
-        </v-card-title>
-
-        <v-card-text>
-          <v-list lines="two">
-            <v-list-item
-            >
-              <template v-slot:prepend>
-                <v-avatar>
-                  <v-img
-                      :src="createImg"
-                      sizes="40"
-                  ></v-img>
-                </v-avatar>
-              </template>
-              <template v-slot:title>
-                <span class="font-weight-bold">{{ t('home.supportedTypes.vanilla.title') }}</span>
-              </template>
-              <template v-slot:subtitle>
-                {{ t('home.supportedTypes.vanilla.desc') }}
-              </template>
-            </v-list-item>
-            <v-list-item
-            >
-              <template v-slot:prepend>
-                <v-avatar>
-                  <v-img
-                      :src="bgImg"
-                      sizes="40"
-                  ></v-img>
-                </v-avatar>
-              </template>
-              <template v-slot:title>
-                <span class="font-weight-bold">{{ t('home.supportedTypes.buildingGadgets.title') }}</span>
-              </template>
-              <template v-slot:subtitle>
-                {{ t('home.supportedTypes.buildingGadgets.desc') }}
-              </template>
-            </v-list-item>
-            <v-list-item
-            >
-              <template v-slot:prepend>
-                <v-avatar>
-                  <v-img
-                      :src="lmImg"
-                      sizes="40"
-                  ></v-img>
-                </v-avatar>
-              </template>
-              <template v-slot:title>
-                <span class="font-weight-bold">{{ t('home.supportedTypes.litematica.title') }}</span>
-              </template>
-              <template v-slot:subtitle>
-                {{ t('home.supportedTypes.litematica.desc') }}
-              </template>
-            </v-list-item>
-            <v-list-item
-            >
-              <template v-slot:prepend>
-                <v-avatar>
-                  <v-img
-                      :src="weImg"
-                      sizes="40"
-                  ></v-img>
-                </v-avatar>
-              </template>
-              <template v-slot:title>
-                <span class="font-weight-bold">{{ t('home.supportedTypes.worldEdit.title') }}</span>
-              </template>
-              <template v-slot:subtitle>
-                {{ t('home.supportedTypes.worldEdit.desc') }}
-              </template>
-            </v-list-item>
-            <v-list-item
-            >
-              <template v-slot:prepend>
-                <v-avatar>
-                  <v-img
-                      :src="beImg"
-                      sizes="40"
-                  ></v-img>
-                </v-avatar>
-              </template>
-              <template v-slot:title>
-                <span class="font-weight-bold">{{ t('home.supportedTypes.bedrock.title') }}</span>
-              </template>
-              <template v-slot:subtitle>
-                {{ t('home.supportedTypes.bedrock.desc') }}
-              </template>
-            </v-list-item>
-          </v-list>
-        </v-card-text>
-      </v-card>
-    </v-col>
-  </v-row>
-  </div>
+        </div>
+      </section>
+      <aside class="actions-panel">
+        <section class="import-panel">
+          <div class="section-heading"><h2>{{ t('desktop.importBlueprint') }}</h2></div>
+          <button class="drop-zone" type="button" :disabled="busy" @click="pick">
+            <v-progress-circular v-if="busy" indeterminate size="32" />
+            <v-icon v-else icon="mdi-tray-arrow-down" size="32" />
+            <span>{{ t('desktop.dropBlueprint') }}</span>
+          </button>
+          <button type="button" class="folder-link" :disabled="busy" @click="pickFolder">
+            <v-icon icon="mdi-folder-plus-outline" size="19"/>{{ t('desktop.importFolder') }}
+          </button>
+        </section>
+        <section class="quick-tools">
+          <div class="section-heading"><h2>{{ t('desktop.quickTools') }}</h2></div>
+          <button v-for="item in quickTools" :key="item.tool" type="button" :class="item.tone" @click="openTool(item.tool)">
+            <v-icon :icon="item.icon" size="20" />
+            <span>{{ t(item.tool === 'preview' ? 'tools.tabs.threeD' : `others.tabs.${item.label}`) }}</span>
+            <v-icon icon="mdi-chevron-right" size="18" class="shortcut-arrow" />
+          </button>
+        </section>
+      </aside>
+    </div>
+  </BlueprintImporter>
 </template>
 
-<style scoped lang="css" src="../assets/css/home.css"></style>
+<style scoped>
+.home-view { background: var(--ui-panel); display: flex; flex-direction: column; }
+.workspace-header { border-bottom: 1px solid var(--ui-line); }
+.home-content {
+  --section: clamp(24px, 4.4vh, 44px);
+  display: grid; grid-template-columns: minmax(0,1fr) clamp(270px, 24vw, 348px);
+  grid-template-rows: auto 1fr; gap: var(--section) var(--ui-inset); flex: 1;
+  width: 100%; max-width: 1500px; margin-inline: auto;
+  padding: clamp(20px, 3.8vh, 40px) var(--ui-inset) 18px;
+}
+.section-heading { min-height: 32px; margin-bottom: 13px; flex-wrap: wrap; }
+.import-panel .section-heading { min-height: 37px; }
+.section-heading h2 { font-size: 1.08rem; }
+.search-panel, .recent-panel { min-width: 0; }
+.search-panel h2 { font-size: 1.24rem; }
+.search-scope, .search-scope button, .home-search, .home-search button, .format-links, .link, .name, .quick-tools button, .folder-link {
+  display: flex; align-items: center;
+}
+.search-scope { gap: 2px; border-radius: 9px; padding: 3px; background: var(--ui-soft); }
+.search-scope button { gap: 7px; padding: 5px 13px; color: var(--ui-muted); font-weight: 550; font-size: .89rem; border-radius: 6px; }
+.search-scope button:hover { color: var(--ui-accent); }
+.search-scope button[aria-pressed=true] { color: var(--ui-accent); background: var(--ui-card); box-shadow: 0 1px 4px #122d241a, 0 0 0 1px var(--ui-rule); }
+.home-search {
+  gap: 11px; padding: 5px 5px 5px 16px; border: 1px solid var(--ui-edge); border-radius: 11px;
+  background: var(--ui-card); color: var(--ui-ink); transition: border-color var(--motion-fast), box-shadow var(--motion-fast);
+}
+.home-search:focus-within { border-color: var(--ui-accent); box-shadow: 0 0 0 3px var(--ui-tint); }
+.home-search > .v-icon, .home-search input::placeholder { color: var(--ui-muted); opacity: 1; }
+.home-search input { flex: 1; min-width: 0; outline: none; font-size: .96rem; }
+.home-search kbd { color: var(--ui-muted); padding: 1px 7px; margin-right: 3px; border: 1px solid var(--ui-line); border-radius: 5px; font-size: .82rem; }
+.home-search:focus-within kbd { visibility: hidden; }
+.home-search button { height: 39px; padding: 0 16px; gap: 8px; background: var(--ui-accent); color: rgb(var(--v-theme-on-primary)); border-radius: 7px; font-weight: 600; }
+.home-search button:hover { filter: brightness(.93); }
+.format-links { margin-top: 11px; gap: 6px; flex-wrap: wrap; }
+.format-links button { color: var(--ui-muted); font-weight: 500; padding: 4px 10px; background: var(--ui-soft); border-radius: 6px; font-size: .85rem; }
+.format-links button:hover { color: var(--ui-accent); background: var(--ui-tint); }
+.link { color: var(--ui-accent); font-size: .875rem; gap: 6px; font-weight: 550; padding: 3px 0; }
+.link:hover { text-decoration: underline; text-underline-offset: 4px; }
+.recent-panel, .recent-list { display: flex; flex-direction: column; }
+.recent-list { flex: 1; }
+.recent-head, .recent-open {
+  display: grid; grid-template-columns: minmax(0,1fr) 21% 14% 92px; align-items: center;
+  column-gap: 12px; min-width: 0; text-align: start; padding-left: 10px;
+}
+.recent-head { background: var(--ui-soft); padding-right: 44px; min-height: 35px; color: var(--ui-muted); font-size: .84rem; font-weight: 550; border-radius: 6px; }
+.recent-row { display: grid; grid-template-columns: minmax(0,1fr) 44px; align-items: center; flex: 1 0 50px; max-height: 68px; }
+.recent-row + .recent-row { border-top: 1px solid var(--ui-rule); }
+.recent-row:hover { background: var(--ui-soft); }
+.recent-row .v-btn { color: var(--ui-muted); justify-self: center; }
+.recent-open { align-self: stretch; padding-block: 5px; }
+.name { gap: 9px; min-width: 0; }
+.name strong { font-weight: 580; font-size: .94rem; }
+.recent-open:hover strong, .recent-row .v-btn:hover { color: var(--ui-accent); }
+.row-meta { color: var(--ui-muted); font-size: .84rem; white-space: nowrap; }
+.empty-recent { display: grid; place-content: center; justify-items: center; gap: 14px; color: var(--ui-muted); min-height: clamp(222px, 38vh, 380px); border-block: 1px solid var(--ui-line); }
+.actions-panel { grid-area: 1 / 2 / 3 / 3; min-width: 0; border-inline-start: 1px solid var(--ui-line); padding-left: var(--ui-inset); }
+.drop-zone {
+  display: grid; place-content: center; justify-items: center; gap: 14px; width: 100%;
+  min-height: clamp(124px, 21vh, 220px); padding: 12px;
+  border-radius: 10px; border: 1px dashed color-mix(in srgb, var(--ui-accent) 43%, transparent);
+  background: color-mix(in srgb, var(--ui-accent) 4%, transparent); color: var(--ui-ink);
+  font-size: .9rem; transition: background-color var(--motion-fast);
+}
+.drop-zone .v-icon { color: var(--ui-accent); transition: transform var(--motion-fast); }
+.drop-zone:hover .v-icon { transform: translateY(-3px); }
+.drop-zone:hover { background: var(--ui-tint); }
+.folder-link { justify-content: center; width: 100%; gap: 8px; margin-top: 10px; min-height: 40px; font-weight: 520; font-size: .9rem; border: 1px solid var(--ui-line); border-radius: 8px; }
+.quick-tools { margin-top: var(--section); }
+.quick-tools button { width: 100%; min-height: clamp(51px, 7.8vh, 72px); text-align: left; padding: 7px 8px 7px 0; gap: 13px; border-radius: 8px; font-weight: 550; font-size: .94rem; transition: background var(--motion-fast); }
+.quick-tools button:hover, .folder-link:hover { background: var(--ui-soft); color: var(--ui-accent); }
+.quick-tools .v-icon:first-child { min-width: 36px; min-height: 36px; color: color-mix(in srgb, var(--tone) 80%, var(--ui-ink)); background: color-mix(in srgb, currentColor 10%, transparent); border-radius: 9px; }
+.shortcut-arrow { margin-left: auto; color: var(--ui-muted); }
+.green { --tone: #328356; }
+.blue { --tone: #4475b3; }
+.orange { --tone: #be702b; }
+.purple { --tone: #8465ae; }
+@media (max-height: 690px) {
+  .home-content { --section: 22px; padding-block: 17px; }
+  .section-heading { margin-bottom: 10px; }
+  .quick-tools button { min-height: 49px; }
+}
+@media (max-width: 1300px) {
+  .recent-head, .recent-open { grid-template-columns: minmax(0,1fr) 23% 92px; }
+  .version { display: none; }
+  .format-links button { padding-inline: 7px; }
+}
+@media (max-width: 920px) {
+  .home-content { grid-template-columns: minmax(0,1fr); }
+  .actions-panel { grid-area: auto; padding-left: 0; border: none; }
+  .quick-tools { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .quick-tools .section-heading { grid-column: 1 / -1; }
+}
+@media (max-width: 620px) {
+  .recent-head, .recent-open { grid-template-columns: minmax(0,1fr) minmax(86px,28%); padding-left: 4px; gap: 6px; }
+  .date, .shortcut-arrow, .home-search kbd { display: none; }
+  .quick-tools button { gap: 8px; }
+  .home-search { padding-left: 10px; gap: 6px; }
+  .home-search button { padding: 0 10px; }
+}
+</style>

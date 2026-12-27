@@ -743,9 +743,13 @@ impl VersionData {
         schematic_sub_type: i32,
     ) -> Vec<GameVersionOption> {
         let (minimum, maximum) = match schematic_type {
+            7 => ((1, 20, 1), None),
             6 => ((1, 7, 10), Some((1, 12, 2))),
             3 if schematic_sub_type == 1 => ((1, 7, 10), None),
-            1 | 2 | 3 | 4 => ((1, 12, 2), None),
+            4 if schematic_sub_type == 2 => ((1, 12, 2), Some((1, 12, 2))),
+            4 if schematic_sub_type == 1 => ((1, 14, 4), Some((1, 19, 4))),
+            4 if schematic_sub_type == 0 => ((1, 20, 1), None),
+            1 | 2 | 3 => ((1, 12, 2), None),
             _ => return Vec::new(),
         };
 
@@ -847,7 +851,9 @@ mod tests {
                 .is_some_and(|version| version.name.starts_with("1."))
         );
 
-        let builder = versions.game_versions_for_format(4, 0);
+        let builder = versions.game_versions_for_format(4, 2);
+        assert_eq!(builder.len(), 1);
+        assert_eq!(versions.game_versions_for_format(4, 0)[0].id, 3465);
         assert_eq!(
             builder.first().map(|version| version.name.as_str()),
             Some("1.12.2")

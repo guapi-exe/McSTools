@@ -36,7 +36,6 @@ export async function fetchHistoryRecord(
 ): Promise<HistoryRecordData> {
     try {
         const response = await invoke<HistoryRecord>('get_history', { schematicId: schematicId });
-        console.log(response)
         return parseHistoryRecord(response);
     } catch (error) {
         toast.error(`发生了一个错误:${error}`, {

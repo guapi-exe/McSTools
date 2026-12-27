@@ -137,50 +137,50 @@ onBeforeUnmount(()=>{disposed=true;active=false;controller?.abort();if(id.value!
 </script>
 
 <template>
-  <section class="batch-workbench pa-4" data-testid="batch-tool">
-    <div class="batch-summary d-flex flex-wrap align-center ga-3 mb-4">
-      <div><h2 class="text-h6">{{ $t('desktop.batchTitle') }}</h2><p class="text-caption text-medium-emphasis">{{ $t('desktop.batchPrivacy') }}</p></div>
-      <v-spacer/><v-chip variant="tonal">{{ $t('desktop.fileCount',{count:items.length}) }}</v-chip><v-chip color="success" variant="tonal">{{ $t('desktop.doneCount',{count:done.length}) }}</v-chip><v-chip color="error" variant="tonal">{{ $t('desktop.failedCount',{count:failed.length}) }}</v-chip>
-    </div>
-    <v-progress-linear v-if="mode==='initialize'" indeterminate color="primary" class="mb-4"/>
-    <v-row>
-      <v-col cols="12" md="4">
-        <v-card variant="outlined" class="pa-4">
-          <h3 class="text-subtitle-1 mb-3">{{ $t('desktop.batchSettings') }}</h3>
-          <div class="batch-drop pa-4 rounded-lg mb-4" :class="{'is-dragging':dragDepth>0}" @dragenter.prevent="!busy && dragDepth++" @dragover.prevent @dragleave.prevent="dragDepth=Math.max(0,dragDepth-1)" @drop.prevent="drop">
-            <v-icon icon="mdi-file-multiple-outline" size="32" class="mb-2"/>
-            <v-btn block color="primary" variant="tonal" :disabled="!ready || busy" @click="pickFiles">{{ $t('desktop.pickFiles') }}</v-btn>
-            <input ref="input" class="batch-file-input" type="file" multiple accept=".litematic,.schem,.schematic,.nbt,.mcstructure,.json,.zip" :aria-label="$t('desktop.batchFiles')" :disabled="!ready || busy" @change="inputChanged"/>
-            <p class="text-caption text-medium-emphasis mt-2">{{ $t('desktop.batchDropNote') }}</p>
-          </div>
-          <BlueprintFormatFields v-model="options" :formats="formats" :disabled="busy || !!done.length"/>
-          <p class="text-caption text-medium-emphasis my-3">{{ done.length?$t('desktop.batchLocked'):$t('desktop.batchSettingsNote') }}</p>
-          <div class="d-flex flex-wrap ga-2">
-            <v-btn color="primary" prepend-icon="mdi-play" :disabled="!ready || busy || (!pending.length && !failed.length)" @click="run()">{{ $t('desktop.startConversion') }}</v-btn>
-            <v-btn variant="tonal" prepend-icon="mdi-refresh" :disabled="busy || !failed.length" @click="run(true)">{{ $t('desktop.retryFailed') }}</v-btn>
-            <v-btn v-if="busy && mode!=='initialize' && mode!=='remove'" color="warning" variant="text" :disabled="stopping" @click="stop">{{ stopping?$t('desktop.stopping'):$t('desktop.stop') }}</v-btn>
-          </div>
-          <p v-if="busy && mode==='convert'" class="text-caption mt-3">{{ $t('desktop.batchCancelNote') }}</p>
-          <p class="text-caption text-medium-emphasis mt-3">{{ $t('desktop.batchResultLimit') }}</p>
-        </v-card>
-      </v-col>
-      <v-col cols="12" md="8">
-        <div class="d-flex flex-wrap align-center ga-2 mb-3">
-          <h3 class="text-subtitle-1">{{ $t('desktop.queue') }}</h3><v-spacer/>
-          <v-btn variant="text" size="small" :disabled="busy || !done.length" @click="removing=done.map(item=>item.id)">{{ $t('desktop.clearCompleted') }}</v-btn>
-          <v-btn variant="text" size="small" :disabled="busy || !items.length" @click="removing=items.map(item=>item.id)">{{ $t('desktop.clearQueue') }}</v-btn>
+  <section class="batch-workbench generator-layout" data-testid="batch-tool">
+    <aside class="generator-inspector">
+      <div class="inspector-body">
+        <h2 class="ui-heading">{{ $t('desktop.batchSettings') }}</h2>
+        <div class="batch-drop" :class="{'is-dragging':dragDepth>0}" @dragenter.prevent="!busy && dragDepth++" @dragover.prevent @dragleave.prevent="dragDepth=Math.max(0,dragDepth-1)" @drop.prevent="drop">
+          <v-btn block color="primary" prepend-icon="mdi-folder-plus-outline" variant="tonal" :disabled="!ready || busy" @click="pickFiles">{{ $t('desktop.pickFiles') }}</v-btn>
+          <input ref="input" class="batch-file-input" type="file" multiple accept=".litematic,.schem,.schematic,.nbt,.mcstructure,.json,.bp,.zip" :aria-label="$t('desktop.batchFiles')" :disabled="!ready || busy" @change="inputChanged"/>
         </div>
-        <v-text-field v-if="items.length>4" v-model="query" :label="$t('desktop.findFile')" prepend-inner-icon="mdi-magnify" clearable density="compact" hide-details class="mb-3" @click:clear="query=''"/>
+        <BlueprintFormatFields v-model="options" :formats="formats" :disabled="busy || !!done.length"/>
+        <p v-if="done.length" class="ui-muted">{{ $t('desktop.batchLocked') }}</p>
+        <p v-if="busy && mode==='convert'" class="ui-muted">{{ $t('desktop.batchCancelNote') }}</p>
+        <details class="batch-limits">
+          <summary>{{ $t('desktop.batchLimits') }}</summary>
+          <p v-for="key in ['batchPrivacy','batchDropNote','batchSettingsNote','batchResultLimit']" :key="key">{{ $t(`desktop.${key}`) }}</p>
+        </details>
+      </div>
+      <div class="inspector-footer">
+        <v-btn v-if="busy && mode!=='initialize' && mode!=='remove'" color="warning" variant="tonal" prepend-icon="mdi-stop" :disabled="stopping" @click="stop">{{ stopping?$t('desktop.stopping'):$t('desktop.stop') }}</v-btn>
+        <template v-else>
+          <v-btn v-if="failed.length" variant="outlined" prepend-icon="mdi-refresh" :disabled="busy" @click="run(true)">{{ $t('desktop.retryFailed') }}</v-btn>
+          <v-btn color="primary" variant="flat" prepend-icon="mdi-play" :disabled="!ready || busy || (!pending.length && !failed.length)" @click="run()">{{ $t('desktop.startConversion') }}</v-btn>
+        </template>
+      </div>
+    </aside>
+    <div class="generator-stage batch-stage">
+        <div class="section-heading batch-summary">
+          <h2>{{ $t('desktop.queue') }} · {{ items.length }}</h2>
+          <div class="workspace-actions" v-if="items.length">
+            <v-btn v-if="done.length" variant="text" :disabled="busy" @click="removing=done.map(item=>item.id)">{{ $t('desktop.clearCompleted') }}</v-btn>
+            <v-btn variant="text" prepend-icon="mdi-trash-can-outline" :disabled="busy" @click="removing=items.map(item=>item.id)">{{ $t('desktop.clearQueue') }}</v-btn>
+          </div>
+        </div>
+        <v-progress-linear v-if="mode==='initialize'" indeterminate color="primary" class="mb-4"/>
+        <v-text-field v-if="items.length>4 || query" v-model="query" :label="$t('desktop.findFile')" prepend-inner-icon="mdi-magnify" clearable density="compact" hide-details class="mb-3" @click:clear="query=''"/>
         <div v-if="items.length" class="mb-3">
           <p class="text-caption mb-2">{{ $t('desktop.batchProgress',{done:done.length+failed.length,count:items.length,input:bytes(inputBytes),output:bytes(outputBytes)}) }}</p>
           <v-progress-linear :model-value="progress" color="primary" rounded height="4"/>
           <v-btn-toggle v-model="filter" mandatory density="compact" color="primary" class="mt-2"><v-btn value="all">{{ $t('desktop.all') }}</v-btn><v-btn value="pending">{{ $t('desktop.pendingCount',{count:pending.length}) }}</v-btn><v-btn value="done">{{ $t('desktop.doneCount',{count:done.length}) }}</v-btn><v-btn value="failed">{{ $t('desktop.failedCount',{count:failed.length}) }}</v-btn></v-btn-toggle>
         </div>
-        <div v-if="!items.length" class="batch-empty text-medium-emphasis"><v-icon icon="mdi-archive-outline" size="40"/><p>{{ $t('desktop.batchEmpty') }}</p></div>
+        <button v-if="!items.length" class="batch-empty ui-board" type="button" :disabled="!ready || busy" :class="{'is-dragging':dragDepth>0}" @dragenter.prevent="!busy && dragDepth++" @dragover.prevent @dragleave.prevent="dragDepth=Math.max(0,dragDepth-1)" @drop.prevent="drop" @click="pickFiles"><v-icon icon="mdi-archive-arrow-up-outline" size="40"/><strong>{{ $t('desktop.batchEmpty') }}</strong><span>.litematic · .schem · .schematic · .nbt · .mcstructure · .json · .bp · .zip</span></button>
         <div v-else-if="!filtered.length" class="batch-empty text-medium-emphasis">{{ $t('desktop.batchNoMatches') }}</div>
         <div v-else ref="list" :style="{height:viewport.height+'px'}" class="batch-list" tabindex="0" :aria-label="$t('desktop.queueList')" @scroll.passive="scrollTop=($event.target as HTMLElement).scrollTop">
           <div class="batch-window" :style="{paddingTop:viewport.paddingTop+'px',paddingBottom:viewport.paddingBottom+'px'}">
-            <article v-for="item in visibleItems" :key="item.id" class="batch-item rounded-lg border pa-2" :class="`batch-item--${item.status}`" :data-status="item.status">
+            <article v-for="item in visibleItems" :key="item.id" class="batch-item pa-2" :class="`batch-item--${item.status}`" :data-status="item.status">
               <div class="batch-row-control">
                 <v-checkbox-btn v-if="item.status==='success'" density="compact" :model-value="selected.has(item.id)" :aria-label="$t('desktop.selectResult',{name:item.name})" :disabled="busy" @update:model-value="toggle(item.id)"/>
                 <v-progress-circular v-else-if="item.status==='processing'" indeterminate color="primary" size="22"/>
@@ -209,26 +209,44 @@ onBeforeUnmount(()=>{disposed=true;active=false;controller?.abort();if(id.value!
         </div>
         <v-alert v-if="notice" type="success" variant="tonal" density="compact" class="mt-3" role="status">{{ notice }}</v-alert>
         <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mt-3 batch-error" role="alert">{{ error }}<v-btn v-if="!ready" variant="text" :disabled="busy" @click="initialize">{{ $t('desktop.retryInitialize') }}</v-btn></v-alert>
-      </v-col>
-    </v-row>
+    </div>
     <v-dialog :model-value="!!detail" max-width="640" @update:model-value="value=>{if(!value)detail=undefined}"><v-card v-if="detail"><v-card-title class="batch-detail-title">{{ detail.name }}</v-card-title><v-card-text class="batch-detail-text"><p v-if="detail.status==='success'" class="mb-3">Java DataVersion: {{ detail.sourceDataVersion??$t('desktop.unknown') }} → {{ detail.outputDataVersion??$t('desktop.notApplicable') }}<br>{{ detail.outputName }} · {{ bytes(detail.outputBytes) }}</p><p v-if="detail.error">{{ exportError(detail.error) }}</p><p v-for="warning in detail.warnings" :key="warning" class="mb-3">{{ exportWarning(warning,$t) }}</p></v-card-text><v-card-actions><v-spacer/><v-btn @click="detail=undefined">{{ $t('desktop.close') }}</v-btn></v-card-actions></v-card></v-dialog>
     <v-dialog :model-value="!!removing" max-width="500" @update:model-value="value=>{if(!value)removing=undefined}"><v-card :title="$t('desktop.removeQueueTitle')"><v-card-text>{{ $t('desktop.removeQueueNote',{count:removing?.length??0}) }}</v-card-text><v-card-actions><v-spacer/><v-btn @click="removing=undefined">{{ $t('desktop.cancel') }}</v-btn><v-btn color="error" @click="remove">{{ $t('desktop.confirmRemove') }}</v-btn></v-card-actions></v-card></v-dialog>
   </section>
 </template>
 <style scoped>
-.batch-workbench {min-width:0;color:rgb(var(--v-theme-on-surface));}
-.batch-drop {border:1px dashed rgba(var(--v-theme-on-surface),.25);text-align:center;}
-.batch-drop.is-dragging {background:rgba(var(--v-theme-primary),.1);}
-.batch-file-input {position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;}
-.batch-empty {min-height:220px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;}
-.batch-list {overflow:auto;overscroll-behavior:contain;}
+.batch-drop { border: 1px dashed var(--ui-edge); border-radius: 9px; padding: 10px; }
+.batch-drop .v-btn { min-height: 38px; height: auto; }
+.batch-empty.is-dragging, .batch-drop.is-dragging, .batch-empty:enabled:hover { background-color: var(--ui-tint); border-color: var(--ui-accent); }
+.batch-file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.batch-limits { color: var(--ui-muted); }
+.batch-limits summary { cursor: pointer; font-weight: 550; }
+.batch-limits p { margin-top: 10px; }
+.batch-limits, .inspector-body p { font-size: .875rem; }
+.inspector-footer > :only-child { grid-column: 1 / -1; }
+.batch-stage { padding: 16px var(--ui-gap); overflow-y: auto; }
+.batch-stage > * { flex: none; }
+.batch-summary { flex-wrap: wrap; margin-bottom: 14px; min-height: 32px; }
+.batch-stage .text-caption { font-size: .85rem !important; }
+.batch-stage .batch-empty {
+  flex: 1; min-height: 160px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; text-align: center; color: var(--ui-muted); border: 1px dashed var(--ui-edge); border-radius: 14px; padding: 16px;
+}
+.batch-empty .v-icon { color: var(--ui-accent); }
+.batch-empty strong { color: var(--ui-ink); font-size: 1.03rem; }
+.batch-empty span { font-size: .86rem; }
+.batch-stage .batch-list { flex: 0 1 auto; min-height: 106px; border-top: 1px solid var(--ui-line); overflow: auto; overscroll-behavior: contain; }
+.batch-stage .v-alert { max-height: 100px; overflow: auto; }
 .batch-window {display:flow-root;}
 .batch-item {display:grid;grid-template-columns:32px minmax(0,1fr) auto auto;align-items:center;gap:8px;height:100px;margin-bottom:6px;}
 .batch-item--processing {background:rgba(var(--v-theme-primary),.06);}
 .batch-row-control {display:flex;align-items:center;justify-content:center;min-width:0;}
 .batch-item-copy {min-width:0;}
 .batch-item-copy strong,.batch-item-copy small {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.batch-item-copy strong {font-size:13px;}.batch-item-copy small {font-size:11px;opacity:.8;}
+.batch-item { border-bottom: 1px solid var(--ui-line); }
+.batch-item:hover { background: var(--ui-soft); }
+.batch-item-copy strong { font-size: .93rem; }
+.batch-item-copy small { font-size: .81rem; color: var(--ui-muted); }
 .batch-row-actions {display:flex;align-items:center;gap:2px;}
 .batch-error,.batch-detail-text {white-space:pre-wrap;overflow-wrap:anywhere;}
 .batch-detail-title {white-space:normal;overflow-wrap:anywhere;}.batch-detail-text {max-height:60vh;overflow:auto;}

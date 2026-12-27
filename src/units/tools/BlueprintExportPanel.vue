@@ -103,8 +103,10 @@ async function initialize() {
     const next = await getExportFormats()
     if (disposed) return
     formats.value = next
+    if (!next.length || (!format.value && props.fixedFormat)) throw new Error($t('desktop.outputFormat') + ' unavailable')
     if (!format.value) formatId.value = next[0].id
     if (!subtype.value) subtypeId.value = format.value!.subtypes[0].id
+    if (subtype.value?.versions.length === 1) versionId.value = subtype.value.versions[0].id
     schedule()
   } catch (reason) { if (!disposed) error.value = exportError(reason) }
 }
@@ -119,8 +121,6 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="blueprint-export-panel">
-    <p v-if="source.kind === 'generated'" class="export-note">{{ $t('desktop.exportGeneratedNote') }}</p>
-    <p v-else class="export-note">{{ $t('desktop.exportCopyNote') }}</p>
     <BlueprintFormatFields :model-value="options" :formats="formats" :disabled="saving || inactive" :fixed-format="fixedFormat" @update:model-value="updateFields"/>
     <v-progress-linear v-if="loading" indeterminate color="primary" class="my-3"/>
     <div v-if="plan" class="export-summary">
@@ -129,7 +129,7 @@ onBeforeUnmount(() => {
       <v-chip v-if="formatId !== 5 && formatId !== 4" size="small">{{ $t('desktop.outputVersion', {version: plan.outputDataVersion ?? $t('desktop.unspecified')}) }}</v-chip>
     </div>
     <template v-if="plan?.compatibility">
-      <p class="export-note">{{ $t('desktop.compatibilityNote', {count: changes.length}) }}</p>
+      <p v-if="changes.length" class="export-note">{{ $t('desktop.compatibilityNote', {count: changes.length}) }}</p>
       <v-alert v-if="!changes.length" type="success" density="compact" variant="tonal">{{ $t('desktop.noChanges') }}</v-alert>
       <v-virtual-scroll v-else :items="changes" :height="Math.min(360, changes.length * 132)" :item-height="132" class="export-changes">
         <template #default="{item}">
@@ -151,26 +151,30 @@ onBeforeUnmount(() => {
       <v-btn variant="text" size="small" :disabled="saving" @click="formats.length ? refresh() : initialize()">{{ $t('desktop.retry') }}</v-btn>
     </v-alert>
     <v-alert v-if="success" type="success" density="compact" variant="tonal" class="my-3" role="status">{{ success }}</v-alert>
-    <p v-if="showCache && plan" class="export-note">
+    <p v-if="showCache && plan && (!plan.canSaveCache || plan.cached)" class="export-note">
       <template v-if="!plan.canSaveCache">{{ $t('desktop.sourceSlot') }}</template>
       <template v-else-if="plan.cached">{{ $t('desktop.cachedDetails', {size: (Number(plan.cached.size) / 1024).toFixed(1), version: plan.cached.output?.game_version ?? $t('desktop.unrecorded')}) }}
       </template>
-      <template v-else>{{ $t('desktop.cacheNote') }}</template>
     </p>
     <div class="export-actions">
       <v-btn v-if="showCache && plan?.cached && plan.canSaveCache" variant="outlined" :disabled="saving || inactive" @click="exportCached">{{ $t('desktop.exportCached') }}</v-btn>
-      <v-btn v-if="showCache" color="primary" :disabled="!ready || !plan?.canSaveCache" :loading="saving" @click="save('converted')">{{ $t('desktop.updateConversion') }}</v-btn>
-      <v-btn color="primary" prepend-icon="mdi-content-save-outline" :disabled="!ready" :loading="saving" @click="save('file')">{{ $t('desktop.saveCopy') }}</v-btn>
+      <v-btn v-if="showCache && plan?.canSaveCache" variant="outlined" :title="$t('desktop.cacheNote')" :disabled="!ready" :loading="saving" @click="save('converted')">{{ $t('desktop.updateConversion') }}</v-btn>
       <v-btn variant="tonal" prepend-icon="mdi-folder-plus-outline" :disabled="!ready" @click="save('library')">{{ $t('desktop.addLibrary') }}</v-btn>
+      <v-btn color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :title="$t(source.kind === 'generated' ? 'desktop.exportGeneratedNote' : 'desktop.exportCopyNote')" :disabled="!ready" :loading="saving" @click="save('file')">{{ $t('desktop.saveCopy') }}</v-btn>
     </div>
   </section>
 </template>
 
 <style scoped>
-.export-note { font-size: 12px; line-height: 1.6; opacity: .75; margin: 8px 0 12px; display: block; }
-.export-summary, .export-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+.blueprint-export-panel { container: export-fields / inline-size; }
+.export-note { font-size: .875rem; line-height: 1.6; color: var(--ui-muted); margin: 12px 0; display: block; }
+.export-summary, .export-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+.export-summary { margin-bottom: 12px; color: var(--ui-muted); }
+.export-actions { justify-content: flex-end; padding-top: 16px; border-top: 1px solid var(--ui-line); }
+.export-actions .v-btn { padding-inline: 12px; }
+.blueprint-export-panel .v-alert { font-size: .9rem; }
 .export-change { min-height: 132px; padding: 8px 2px 12px; }
 .export-change-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.export-id { font-size: 11px; opacity: .65; overflow-wrap: anywhere; margin: 3px 0 9px; }
+.export-id { font-size: .81rem; color: var(--ui-muted); overflow-wrap: anywhere; margin: 3px 0 9px; }
 .export-changes { padding-right: 10px; }
 </style>

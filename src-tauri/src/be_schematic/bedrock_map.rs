@@ -2,13 +2,9 @@ use crate::utils::block_state_pos_list::{BlockData, BlockId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
-/// Authoritative Bedrock -> Java block state mapping from PrismarineJS
-/// minecraft-data (1.20.0):
-/// https://github.com/PrismarineJS/minecraft-data/blob/master/data/bedrock/1.20.0/blocksB2J.json
+// PrismarineJS/minecraft-data: 1.21.111 with 1.20.0 input aliases.
+// See scripts/sync-bedrock-states.mjs for pinned sources and NBT type checks.
 const B2J_DATA: &str = include_str!("../../data/bedrock_blocks_b2j.json");
-
-/// Authoritative Java -> Bedrock block state mapping from the same source:
-/// https://github.com/PrismarineJS/minecraft-data/blob/master/data/bedrock/1.20.0/blocksJ2B.json
 const J2B_DATA: &str = include_str!("../../data/bedrock_blocks_j2b.json");
 
 static MAP: OnceLock<BedrockBlockMap> = OnceLock::new();
@@ -112,6 +108,22 @@ impl BedrockBlockMap {
     }
 
     pub fn to_java(&self, block: &BlockData) -> Option<Arc<BlockData>> {
+        let alias = match block
+            .id
+            .name
+            .strip_prefix("minecraft:")
+            .unwrap_or(&block.id.name)
+        {
+            "pistonArmCollision" => Some("minecraft:piston_arm_collision"),
+            "stickyPistonArmCollision" => Some("minecraft:sticky_piston_arm_collision"),
+            "slime_block" => Some("minecraft:slime"),
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            let mut normalized = block.clone();
+            normalized.id.name = Arc::from(alias);
+            return self.lookup(&self.b2j, &self.b2j_by_name, &normalized);
+        }
         self.lookup(&self.b2j, &self.b2j_by_name, block)
     }
 
@@ -144,12 +156,11 @@ impl BedrockBlockMap {
             Arc::<str>::from(format!("minecraft:{}", block.id.name))
         };
         let key = (name.clone(), block.properties.clone());
-        for properties in state_variants(&key.1) {
-            if let Some(mapped) = map.get(&(name.clone(), properties)) {
-                return Some(mapped.clone());
-            }
+        if let Some(mapped) = map.get(&key) {
+            return Some(mapped.clone());
         }
-
+        // compare_properties below also handles numeric/boolean aliases, without
+        // allocating 2^n permutations for an untrusted palette entry.
         // A state table normally contains every legal combination, but real
         // files often omit defaults or carry an extra property from another
         // game release. Match the most specific compatible state instead of
@@ -200,27 +211,6 @@ fn values_equal(left: &str, right: &str) -> bool {
         || (canonical_bool(left).is_some() && canonical_bool(left) == canonical_bool(right))
 }
 
-fn state_variants(properties: &BTreeMap<Arc<str>, Arc<str>>) -> Vec<BTreeMap<Arc<str>, Arc<str>>> {
-    let mut variants = vec![properties.clone()];
-    for key in properties.keys() {
-        let Some(alias) = properties.get(key).and_then(|value| match value.as_ref() {
-            "0" => Some("false"),
-            "1" => Some("true"),
-            "false" => Some("0"),
-            "true" => Some("1"),
-            _ => None,
-        }) else {
-            continue;
-        };
-        let current = variants.clone();
-        for mut variant in current {
-            variant.insert(key.clone(), Arc::<str>::from(alias));
-            variants.push(variant);
-        }
-    }
-    variants
-}
-
 fn compare_properties(
     input: &BTreeMap<Arc<str>, Arc<str>>,
     candidate: &BTreeMap<Arc<str>, Arc<str>>,
@@ -249,7 +239,9 @@ fn default_state_score(name: &str, properties: &BTreeMap<Arc<str>, Arc<str>>) ->
             let expected = match key.as_ref() {
                 "axis" | "pillar_axis" => Some("y"),
                 "facing" | "direction" => Some("north"),
-                "half" => Some("bottom"),
+                "half" if name.ends_with("_door") => Some("lower"),
+                "half" | "minecraft:vertical_half" => Some("bottom"),
+                "minecraft:cardinal_direction" => Some("north"),
                 "shape" => Some("straight"),
                 "face" => Some("floor"),
                 "hinge" => Some("left"),
@@ -347,20 +339,19 @@ mod tests {
 
     #[test]
     fn boolean_state_aliases_never_flip_the_state_value() {
-        let properties = [(Arc::<str>::from("drag_down"), Arc::<str>::from("1"))]
-            .into_iter()
-            .collect();
-        let variants = state_variants(&properties);
-
-        assert!(variants
-            .iter()
-            .any(|variant| { variant.get("drag_down").map(AsRef::as_ref) == Some("true") }));
-        assert!(variants.iter().all(|variant| {
-            !matches!(
-                variant.get("drag_down").map(AsRef::as_ref),
-                Some("0" | "false")
-            )
-        }));
+        assert!(values_equal("1", "true") && values_equal("0", "false"));
+        assert!(!values_equal("true", "0") && !values_equal("false", "1"));
+        let mut bubble = block("minecraft:bubble_column");
+        for n in 0..64 {
+            bubble
+                .properties
+                .insert(Arc::from(format!("unknown_{n}")), Arc::from("1"));
+        }
+        bubble
+            .properties
+            .insert(Arc::from("drag_down"), Arc::from("true"));
+        let result = bedrock_map().to_java(&bubble).unwrap();
+        assert_eq!(&*result.properties["drag"], "true");
     }
 
     #[test]
@@ -423,8 +414,10 @@ mod tests {
             .to_bedrock(&block("minecraft:stone_slab"))
             .expect("stone slab default");
         assert_eq!(
-            slab.properties.get("stone_slab_type_4").map(AsRef::as_ref),
-            Some("stone")
+            slab.properties
+                .get("minecraft:vertical_half")
+                .map(AsRef::as_ref),
+            Some("bottom")
         );
 
         let door = map

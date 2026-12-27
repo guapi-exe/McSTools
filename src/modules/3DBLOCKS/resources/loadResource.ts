@@ -9,6 +9,8 @@ import {
 } from "deepslate";
 import {blockResources} from "./ResourceStore";
 import {blockIconSpriteMap} from './IconSprites';
+import {localPacks, readPack, validateTextureLinks, type ModPack} from './modAssets';
+import {layoutAtlas} from './atlasLayout';
 
 const yieldToMainThread = async () => {
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -28,9 +30,7 @@ interface ResourceData {
     namespace: string;
     blockDefinitions: Record<string, BlockDefinition>;
     blockModels: Record<string, BlockModel>;
-    textureAtlas: TextureAtlas;
-    atlasImage: ImageData;
-    atlasSize: number;
+    atlasImage: HTMLImageElement | HTMLCanvasElement;
     rawUvMap: Record<string, [number, number, number, number]>;
     opaqueBlocks: Set<string>;
     iconAtlasUrl?: string;
@@ -77,7 +77,7 @@ async function loadModResource(modName: string): Promise<ResourceData | null> {
                 URL.revokeObjectURL(atlasUrl);
                 resolve(image);
             };
-            image.onerror = reject;
+            image.onerror = event => { URL.revokeObjectURL(atlasUrl); reject(event) };
             image.src = atlasUrl;
         });
         
@@ -93,23 +93,6 @@ async function loadModResource(modName: string): Promise<ResourceData | null> {
             blockModels[fullId] = BlockModel.fromJson(models[id]);
         });
         
-        const atlasSize = upperPowerOfTwo(Math.max(atlasImage.width, atlasImage.height));
-        
-        let atlasData: ImageData;
-        if (typeof OffscreenCanvas !== 'undefined') {
-            const offscreen = new OffscreenCanvas(atlasSize, atlasSize);
-            const ctx = offscreen.getContext('2d')!;
-            ctx.drawImage(atlasImage, 0, 0);
-            atlasData = ctx.getImageData(0, 0, atlasSize, atlasSize);
-        } else {
-            const atlasCanvas = document.createElement('canvas');
-            atlasCanvas.width = atlasSize;
-            atlasCanvas.height = atlasSize;
-            const atlasCtx = atlasCanvas.getContext('2d')!;
-            atlasCtx.drawImage(atlasImage, 0, 0);
-            atlasData = atlasCtx.getImageData(0, 0, atlasSize, atlasSize);
-        }
-        
         const rawUvMap: Record<string, [number, number, number, number]> = {};
         Object.keys(uvMap).forEach(id => {
             const [u, v, du, dv] = uvMap[id];
@@ -118,15 +101,9 @@ async function loadModResource(modName: string): Promise<ResourceData | null> {
             rawUvMap[fullId] = [u, v, u + du, v + dv2];
         });
         
-        const idMap: Record<string, [number, number, number, number]> = {};
-        Object.entries(rawUvMap).forEach(([id, [u0, v0, u1, v1]]) => {
-            idMap[id] = [u0 / atlasSize, v0 / atlasSize, u1 / atlasSize, v1 / atlasSize];
-        });
-        
-        const textureAtlas = new TextureAtlas(atlasData, idMap);
         
         const opaqueBlocks = new Set<string>(
-            opaqueData.opaque.map(id => `${config.namespace}:${id}`)
+            opaqueData.opaque.map(id => id.includes(':') ? id : `${config.namespace}:${id}`)
         );
         
         let iconAtlasUrl: string | undefined;
@@ -157,6 +134,8 @@ async function loadModResource(modName: string): Promise<ResourceData | null> {
                 iconUvMap![id] = [x / iconWidth, y / iconHeight, (x + w) / iconWidth, (y + h) / iconHeight];
             });
         } catch (iconErr) {
+            if (iconAtlasUrl) URL.revokeObjectURL(iconAtlasUrl);
+            iconAtlasUrl = undefined;
             console.warn(`Failed to load icons for ${modName}, will skip:`, iconErr);
         }
         
@@ -164,9 +143,7 @@ async function loadModResource(modName: string): Promise<ResourceData | null> {
             namespace: config.namespace,
             blockDefinitions,
             blockModels,
-            textureAtlas,
-            atlasImage: atlasData,
-            atlasSize,
+            atlasImage,
             rawUvMap,
             opaqueBlocks,
             iconAtlasUrl,
@@ -177,6 +154,39 @@ async function loadModResource(modName: string): Promise<ResourceData | null> {
         console.error(`Failed to load resource for ${modName}:`, err);
         return null;
     }
+}
+
+/** Use the first animation frame and the same 16px grid as vanilla blocks.
+ * Decode one PNG at a time so a large mod does not retain every bitmap. */
+export async function buildStaticResource(pack: ModPack): Promise<ResourceData> {
+    const {namespace} = pack;
+    const blockDefinitions: Record<string, BlockDefinition> = {};
+    const blockModels: Record<string, BlockModel> = {};
+    for (const [id, def] of Object.entries(pack.definitions)) {
+        blockDefinitions[`${namespace}:${id}`] = BlockDefinition.fromJson(def);
+    }
+    for (const [id, model] of Object.entries(pack.models)) {
+        blockModels[`${namespace}:${id}`] = BlockModel.fromJson(model);
+    }
+    const textures = Object.entries(pack.textures);
+    const atlasSize = upperPowerOfTwo(Math.max(1, Math.ceil(Math.sqrt(textures.length))) * 16);
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = atlasSize;
+    const ctx = canvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
+    const rawUvMap: ResourceData['rawUvMap'] = {};
+    try {
+        for (let i = 0; i < textures.length; i++) {
+            const [id, blob] = textures[i];
+            const x = (i * 16) % atlasSize, y = Math.floor(i * 16 / atlasSize) * 16;
+            const bitmap = await createImageBitmap(blob);
+            try {
+                ctx.drawImage(bitmap, 0, 0, bitmap.width, Math.min(bitmap.height, bitmap.width), x,y,16,16);
+                rawUvMap[`${namespace}:${id}`] = [x,y,x+16,y+16];
+            } finally {bitmap.close()}
+        }
+        return {namespace, blockDefinitions, blockModels, atlasImage:canvas, rawUvMap, opaqueBlocks:new Set()};
+    } catch (error) {canvas.width = canvas.height = 0;throw error}
 }
 
 export async function loadResource() {
@@ -196,6 +206,14 @@ export async function loadResource() {
             }
         }
         
+        const installed = new Set(validResources.map(r=>r.namespace));
+        for (const {namespace} of await localPacks().catch(()=>[])) {
+            if (installed.has(namespace)) continue;
+            try {
+                const pack = await readPack(namespace);
+                if (pack) validResources.push(await buildStaticResource(pack));
+            } catch { console.warn('Skipped unavailable local block resources:',namespace) }
+        }
         if (validResources.length === 0) {
             console.error('No valid resources loaded');
             return null;
@@ -204,9 +222,9 @@ export async function loadResource() {
         const mergedBlockDefinitions: Record<string, BlockDefinition> = {};
         const mergedBlockModels: Record<string, BlockModel> = {};
         const mergedOpaqueBlocks = new Set<string>();
-        Object.keys(blockIconSpriteMap).forEach((key) => {
-            delete blockIconSpriteMap[key]
-        })
+        const previousUrls = new Set(Object.values(blockIconSpriteMap).map(sprite=>sprite.atlasUrl));
+        for (const url of previousUrls) URL.revokeObjectURL(url);
+        for (const key of Object.keys(blockIconSpriteMap)) delete blockIconSpriteMap[key];
         
         validResources.forEach(resource => {
             Object.assign(mergedBlockDefinitions, resource.blockDefinitions);
@@ -214,73 +232,20 @@ export async function loadResource() {
             resource.opaqueBlocks.forEach(id => mergedOpaqueBlocks.add(id));
         });
         
-        let totalArea = 0;
-        let maxSize = 0;
-        validResources.forEach(r => {
-            totalArea += r.atlasSize * r.atlasSize;
-            maxSize = Math.max(maxSize, r.atlasSize);
-        });
-        
-        let mergedAtlasSize = maxSize;
-        while (mergedAtlasSize * mergedAtlasSize < totalArea) {
-            mergedAtlasSize *= 2;
-        }
-        mergedAtlasSize = Math.min(16384, mergedAtlasSize);
-
-        let mergedCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-        if (typeof OffscreenCanvas !== 'undefined') {
-            const mergedCanvas = new OffscreenCanvas(mergedAtlasSize, mergedAtlasSize);
-            mergedCtx = mergedCanvas.getContext('2d')!;
-        } else {
-            const mergedCanvas = document.createElement('canvas');
-            mergedCanvas.width = mergedAtlasSize;
-            mergedCanvas.height = mergedAtlasSize;
-            mergedCtx = mergedCanvas.getContext('2d')!;
-        }
-        
-        const atlasPositions = new Map<string, { x: number, y: number, size: number }>();
-        let currentX = 0;
-        let currentY = 0;
-        let rowHeight = 0;
-        
-        for (let i = 0; i < validResources.length; i++) {
-            const resource = validResources[i];
-            const atlasData = resource.atlasImage;
-            const atlasSize = resource.atlasSize;
-            if (currentX + atlasSize > mergedAtlasSize) {
-                currentX = 0;
-                currentY += rowHeight;
-                rowHeight = 0;
-            }
-            if (currentY + atlasSize > mergedAtlasSize) {
-                console.error(`Cannot fit ${resource.namespace} atlas! Position (${currentX}, ${currentY}) + size ${atlasSize} exceeds ${mergedAtlasSize}`);
-                continue;
-            }
-            mergedCtx.putImageData(atlasData, currentX, currentY);
-            atlasPositions.set(resource.namespace, { x: currentX, y: currentY, size: atlasSize });
-            currentX += atlasSize;
-            rowHeight = Math.max(rowHeight, atlasSize);
-            if (i % 2 === 0) {
-                await yieldToMainThread();
-            }
-        }
-        
-        const mergedAtlasData = mergedCtx.getImageData(0, 0, mergedAtlasSize, mergedAtlasSize);
-        
+        const {size,frames} = layoutAtlas(validResources);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = size;
+        const ctx = canvas.getContext('2d')!;
+        ctx.imageSmoothingEnabled = false;
         const mergedUvMap: Record<string, [number, number, number, number]> = {};
+        for (const {source,id,u,v,width:w,height:h,x,y} of frames) {
+            ctx.drawImage(validResources[source].atlasImage, u,v,w,h, x,y,w,h);
+            mergedUvMap[id] = [x/size, y/size, (x+w)/size, (y+h)/size];
+        }
+        const mergedAtlasData = ctx.getImageData(0,0,size,size);
+        canvas.width = canvas.height = 0;
         for (let i = 0; i < validResources.length; i++) {
             const resource = validResources[i];
-            const pos = atlasPositions.get(resource.namespace)!;
-            const entries = Object.entries(resource.rawUvMap);
-            for (const [id, [u0, v0, u1, v1]] of entries) {
-                mergedUvMap[id] = [
-                    (pos.x + u0) / mergedAtlasSize,
-                    (pos.y + v0) / mergedAtlasSize,
-                    (pos.x + u1) / mergedAtlasSize,
-                    (pos.y + v1) / mergedAtlasSize
-                ];
-            }
-            
             if (resource.iconAtlasUrl && resource.iconUvMap) {
                 Object.entries(resource.iconUvMap).forEach(([id, uv]) => {
                     blockIconSpriteMap[id] = {
@@ -296,12 +261,19 @@ export async function loadResource() {
         }
         
         const mergedTextureAtlas = new TextureAtlas(mergedAtlasData, mergedUvMap);
-        const models = Object.values(mergedBlockModels) as any[]
+        const models = Object.entries(mergedBlockModels)
         for (let i = 0; i < models.length; i++) {
-            const model = models[i]
+            const [name,model] = models[i]
             model.flatten({ 
                 getBlockModel: (id: Identifier) => mergedBlockModels[id.toString()] || null 
             });
+            // A local child may introduce a cycle only after vanilla parent
+            // textures are inherited. Never let it reach getTexture's loop.
+            if (!name.startsWith('minecraft:')) {
+                const {textures} = model as unknown as {textures?:Record<string,string>};
+                try { validateTextureLinks(textures, name) }
+                catch { delete mergedBlockModels[name] }
+            }
             if (i % 150 === 0) {
                 await yieldToMainThread();
             }
@@ -341,6 +313,7 @@ export async function loadResource() {
         
         console.log(`Loaded ${validResources.length} mod resources:`, 
             validResources.map(r => r.namespace).join(', '));
+        return blockResources.value;
 
     } catch (err) {
         console.error('Failed to load resources:', err);

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed, defineAsyncComponent, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, shallowRef, watch} from "vue";
 import {open as openDialog} from "@tauri-apps/plugin-dialog";
-import {fetchSchematicPreviewData, type SchematicPreviewBlockState, type SchematicPreviewData} from "../../modules/schematic_data.ts";
+import {fetchSchematicPreviewData, type SchematicPreviewData} from "../../modules/schematic_data.ts";
 import type {EditRegion, EditorPoint, PickMode, WorkPlane} from '../../modules/blueprint_editor';
 import {hitRegionFace, moveRegionFace, pickWorkPlane, rayAxisParameter, type RegionFace} from '../../modules/editor_geometry';
 const BlueprintEditor = defineAsyncComponent(() => import('./BlueprintEditor.vue'));
@@ -18,7 +18,8 @@ let editorHighlightId: string | null = null;
 let regionDrag: {face: RegionFace; start: number; region: EditRegion} | null = null;
 const toggleEditor = () => { editorOpened.value = true; editorVisible.value = !editorVisible.value; };
 import {schematic_id, schematicData} from "../../modules/tools_data.ts";
-import {toast, getIconUrl} from "../../modules/others.ts";
+import {toast} from "../../modules/others.ts";
+import {getIconUrl} from '../../modules/block_icons'
 import {
   BlockWorld,
   InteractiveCanvas,
@@ -31,35 +32,47 @@ import {
   type Vec3,
 } from "../../modules/3DBLOCKS";
 import {
-  layers,
-  layerMap,
   currentLayer,
   camera_l,
   interactiveCanvas,
   size_l,
   loading_threeD,
-  once_threeD,
   structure_l,
   structureRenderer,
   gl_ctx
 } from "../../modules/threeD_data.ts"
+import {resolveOrbitViewPreset} from '../../modules/3DBLOCKS/runtime/viewPresets';
+import {materialName} from '../../modules/materials/block_names';
 import { useI18n } from 'vue-i18n';
-const { t: $t } = useI18n();
-const materialOverview = ref<{id: string, name: string, count: number}[]>([]);
+import {useTheme} from 'vuetify'
+const { t: $t, locale } = useI18n();
+const theme = useTheme()
+const canvasColor = computed<Vec3>(() => theme.current.value.dark ? [0.076, 0.109, 0.099] : [0.942, 0.957, 0.951])
+watch(canvasColor, () => { if (componentActive.value) interactiveCanvas.value?.redraw() })
+const materialCounts = shallowRef<Map<string, number>>(new Map());
+const materialSearch = ref('');
+const sortedMaterials = computed(() => Array.from(materialCounts.value,
+  ([id, count]) => ({id, count, name: materialName(id, locale.value)}))
+  .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)));
+const materialOverview = computed(() => {
+  const term = (materialSearch.value ?? '').trim().toLowerCase();
+  return term ? sortedMaterials.value.filter(item => item.id.toLowerCase().includes(term) || item.name.toLowerCase().includes(term))
+    : sortedMaterials.value;
+});
 const selectedMaterialId = ref<string | null>(null);
 const progress = ref(0)
 const sureLoading = ref<boolean>(false);
-const showMaterialList = ref(true);
+const showMaterialList = ref(window.matchMedia('(min-width: 720px)').matches);
 const exportingView = ref(false);
 const exportingObjPackage = ref(false);
 const objExportProgress = ref<ObjStructureExportProgress | null>(null);
 const exportdata = ref(false);
 const previewFullscreen = ref(false);
+const exportMenu = ref(false);
 
 const LARGE_VOLUME_THRESHOLD = 100 * 100 * 100;
 const LARGE_BLOCK_THRESHOLD = 250_000;
 const PARSE_SLICE_SIZE = 20_000;
-const STRUCTURE_ADD_SLICE_SIZE = 8_000;
 const MESH_BUILD_SLICE_SIZE = 1_200;
 const MATERIAL_HIGHLIGHT_SLICE_SIZE = 25_000;
 
@@ -224,7 +237,7 @@ const raycastBlocks = (
   const size = size_l.value;
   if (!world || !size) return null;
 
-  const boundsHit = rayIntersectBounds(rayOrigin, rayDir, [0, 0, 0], size);
+  const boundsHit = rayIntersectBounds(rayOrigin, rayDir, [0, world.minY, 0], [size[0], world.maxY + 1, size[2]]);
   if (boundsHit === null) return null;
 
   const startT = Math.max(0, boundsHit.entry);
@@ -286,36 +299,49 @@ const raycastBlocks = (
   return null;
 };
 
-type ViewType = 'free' | 'front' | 'side' | 'top';
+type ViewType = 'free' | 'isometric' | 'front' | 'side' | 'top';
+const views = [
+  {id: 'free', icon: 'mdi-fit-to-screen', label: 'fitView'},
+  {id: 'isometric', icon: 'mdi-cube-outline', label: 'isometricView'},
+  {id: 'front', icon: 'mdi-axis-z-arrow', label: 'frontView'},
+  {id: 'side', icon: 'mdi-axis-x-arrow', label: 'sideView'},
+  {id: 'top', icon: 'mdi-axis-y-arrow', label: 'topView'},
+] as const;
 const currentView = ref<ViewType>('free');
-let layerUpdateScheduled = false;
-let layerUpdateInProgress = false;
-let pendingLayerTarget: number | null = null;
-let renderedStructureRef: BlockWorld | null = null;
-let lastAppliedLayer = -1;
-let lastAppliedSingleLayerMode = false;
-let cacheMode: 'single' | 'cumulative' | null = null;
-let cumulativeStructureCache: BlockWorld | null = null;
-let cumulativeTopLayer = -1;
-let cumulativeMaterialMap = new Map<string, number>();
-const singleLayerStructureCache = new Map<number, BlockWorld>();
-const singleLayerMaterialCache = new Map<number, {id: string, name: string, count: number}[]>();
-const MAX_SINGLE_LAYER_CACHE = 12;
-let layerPalette: SchematicPreviewBlockState[] = [];
+const sliceMode = ref<'all' | 'range' | 'single'>('all');
+const sliceModes = ['all', 'range', 'single'] as const;
+const maxLayer = computed(() => Math.max(0, (size_l.value?.[1] ?? 1) - 1));
+const showGrid = ref(false);
+const orbitControls = ref(true);
+const busySlice = ref(false);
+const previewShell = ref<HTMLElement | null>(null);
+const canvasElement = ref<HTMLCanvasElement | null>(null);
+let layerFrame = 0;
+let fullWorld: BlockWorld | null = null;
+let countsByLayer = new Map<number, Map<string, number>>();
+let allCounts = new Map<string, number>();
 
-type LayerUpdateResult = {
-  structureChanged: boolean,
-  changedChunkPositions?: [number, number, number][],
+const setMode = (mode: typeof sliceMode.value) => {
+  sliceMode.value = mode;
+  if (mode === 'all') currentLayer.value = maxLayer.value;
 };
-
-const toMaterialOverview = (materialMap: Map<string, number>) => {
-  return Array.from(materialMap.entries())
-      .map(([id, count]) => ({
-        id,
-        name: id.split(':').pop() || id,
-        count
-      }))
-      .sort((a, b) => b.count - a.count);
+const setLayer = (y: number) => {
+  if (sliceMode.value === 'all') sliceMode.value = 'range';
+  currentLayer.value = Math.max(0, Math.min(maxLayer.value, y));
+};
+const layerView = () => {
+  const top = sliceMode.value === 'all' ? maxLayer.value : currentLayer.value;
+  return fullWorld!.withLayers(sliceMode.value === 'single' ? top : 0, top);
+};
+const materialsInView = (world: BlockWorld) => {
+  if (world.minY === 0 && world.maxY === maxLayer.value) return allCounts;
+  if (world.minY === world.maxY) return countsByLayer.get(world.minY) ?? new Map<string, number>();
+  const counts = new Map<string, number>();
+  for (const [y, layer] of countsByLayer) {
+    if (y < world.minY || y > world.maxY) continue;
+    for (const [id, count] of layer) counts.set(id, (counts.get(id) ?? 0) + count);
+  }
+  return counts;
 };
 
 const clearSelectedMaterialHighlight = (clearSelection = true, redraw = true) => {
@@ -340,17 +366,15 @@ const refreshSelectedMaterialHighlight = async (
 
   const taskId = ++materialHighlightTaskId;
   const positions: Vec3[] = [];
-  const blocks = world.getBlocks();
-
-  for (let index = 0; index < blocks.length; index += 1) {
+  let index = 0;
+  for (const block of world.iterateBlocks()) {
     if (taskId !== materialHighlightTaskId || selectedMaterialId.value !== materialId) return;
 
-    const block = blocks[index];
     if (block.state.getName().toString() === materialId) {
       positions.push([block.pos[0], block.pos[1], block.pos[2]]);
     }
 
-    if (index > 0 && index % MATERIAL_HIGHLIGHT_SLICE_SIZE === 0) {
+    if (++index % MATERIAL_HIGHLIGHT_SLICE_SIZE === 0) {
       await yieldToUi(runId, signal);
     }
   }
@@ -374,332 +398,98 @@ const toggleMaterialHighlight = (materialId: string) => {
   });
 };
 
-const addLayerToStructure = async (
-  targetStructure: BlockWorld,
-  layerY: number,
-  materialMap?: Map<string, number>,
-  changedChunkKeys?: Set<string>,
-  chunkSize: number = 16,
-  runId: number = activeRunId,
-  signal?: AbortSignal,
-) => {
-  const layerBlocks = layers.value[layerY];
-  if (!layerBlocks) return;
-  for (let index = 0; index < layerBlocks.length; index += 4) {
-    const state = layerPalette[layerBlocks[index + 3]];
-    if (!state) continue;
-
-    const pos: Vec3 = [
-      layerBlocks[index],
-      layerBlocks[index + 1],
-      layerBlocks[index + 2],
-    ];
-    targetStructure.addBlock(pos, state.id, state.properties);
-
-    if (changedChunkKeys) {
-      const chunkX = Math.floor(pos[0] / chunkSize);
-      const chunkY = Math.floor(pos[1] / chunkSize);
-      const chunkZ = Math.floor(pos[2] / chunkSize);
-      changedChunkKeys.add(`${chunkX},${chunkY},${chunkZ}`);
-    }
-
-    if (materialMap) {
-      const blockId = state.id;
-      if (blockId) {
-        materialMap.set(blockId, (materialMap.get(blockId) || 0) + 1);
-      }
-    }
-    if (index > 0 && (index / 4) % STRUCTURE_ADD_SLICE_SIZE === 0) {
-      await yieldToUi(runId, signal);
-    }
-  }
-};
-
-const resetStructureCaches = () => {
-  cacheMode = null;
-  cumulativeStructureCache = null;
-  cumulativeTopLayer = -1;
-  cumulativeMaterialMap.clear();
-  singleLayerStructureCache.clear();
-  singleLayerMaterialCache.clear();
-  renderedStructureRef = null;
-  lastAppliedLayer = -1;
-  lastAppliedSingleLayerMode = false;
-};
-
-const applyLayerToRenderer = async (
-  targetLayer: number,
-  runId: number = activeRunId,
-  signal: AbortSignal | undefined = activeAbortController?.signal,
-) => {
-  const updateResult = await updateStructure(targetLayer, runId, signal);
-  throwIfStale(runId, signal);
-  const renderer = structureRenderer.value;
-  const nextStructure = structure_l.value;
-  if (!renderer || !nextStructure || !updateResult) return;
-
-  if (lastAppliedLayer === targetLayer && lastAppliedSingleLayerMode === once_threeD.value) {
-    interactiveCanvas.value?.redraw();
-    return;
-  }
-
-  if (updateResult.structureChanged || renderedStructureRef !== nextStructure) {
-    await renderer.setStructureProgressiveAsync(nextStructure, MESH_BUILD_SLICE_SIZE, signal, () => {
-      interactiveCanvas.value?.redraw();
-    });
-    renderedStructureRef = nextStructure;
-  } else if (updateResult.changedChunkPositions && updateResult.changedChunkPositions.length > 0) {
-    await renderer.updateStructureBuffersProgressiveAsync(updateResult.changedChunkPositions as any, MESH_BUILD_SLICE_SIZE, signal, () => {
-      interactiveCanvas.value?.redraw();
-    });
-  }
-
-  throwIfStale(runId, signal);
-  await refreshSelectedMaterialHighlight(runId, signal);
-  throwIfStale(runId, signal);
-  lastAppliedLayer = targetLayer;
-  lastAppliedSingleLayerMode = once_threeD.value;
-  interactiveCanvas.value?.redraw();
-};
-
-const scheduleLayerUpdate = (targetLayer: number) => {
-  pendingLayerTarget = Number(targetLayer);
-
-  if (loading_threeD.value && !structureRenderer.value) return;
-
-  if (layerUpdateInProgress) {
-    activeLayerAbortController?.abort();
-    return;
-  }
-
-  if (layerUpdateScheduled) return;
-
+const scheduleLayerUpdate = () => {
+  if (loading_threeD.value || !fullWorld || !structureRenderer.value) return;
+  activeLayerAbortController?.abort();
+  if (layerFrame) cancelAnimationFrame(layerFrame);
+  busySlice.value = true;
   const runId = activeRunId;
-  layerUpdateScheduled = true;
-
-  requestAnimationFrame(async () => {
-    layerUpdateScheduled = false;
-    if (runId !== activeRunId || layerUpdateInProgress) return;
-
-    layerUpdateInProgress = true;
+  layerFrame = requestAnimationFrame(async () => {
+    layerFrame = 0;
+    const controller = new AbortController();
+    activeLayerAbortController = controller;
     try {
-      while (pendingLayerTarget !== null && runId === activeRunId) {
-        const target = pendingLayerTarget;
-        pendingLayerTarget = null;
-
-        activeLayerAbortController = new AbortController();
-        const signal = activeLayerAbortController.signal;
-        await applyLayerToRenderer(target, runId, signal);
-      }
+      const previous = structure_l.value!;
+      const next = layerView();
+      if (previous.minY === next.minY && previous.maxY === next.maxY) return;
+      const renderer = structureRenderer.value!;
+      const chunks = fullWorld!.changedLayerChunks(previous, next, renderer.getChunkSize());
+      await renderer.setLayerView(next, chunks, MESH_BUILD_SLICE_SIZE, controller.signal);
+      throwIfStale(runId, controller.signal);
+      structure_l.value = next;
+      materialCounts.value = materialsInView(next);
+      hoveredBlock.value = null;
+      showBlockInfo.value = false;
+      clearSelectedMaterialHighlight(false, false);
+      interactiveCanvas.value?.redraw();
+      await refreshSelectedMaterialHighlight(runId, activeAbortController?.signal);
     } catch (error) {
-      if (!isAbortError(error)) {
-        console.error('[3DBLOCKS] layer update failed', error);
-      }
+      if (!isAbortError(error)) toast.error($t('toolsThreeD.error', {error: String(error)}));
     } finally {
-      activeLayerAbortController = null;
-      layerUpdateInProgress = false;
-      if (pendingLayerTarget !== null && runId === activeRunId) {
-        scheduleLayerUpdate(pendingLayerTarget);
+      if (activeLayerAbortController === controller) {
+        activeLayerAbortController = null;
+        if (!layerFrame) busySlice.value = false;
       }
     }
   });
 };
 
 const loadStructure = async (runId: number, signal: AbortSignal, override?: SchematicPreviewData) => {
+  const data = override ?? editor.value?.getPreview() ?? await fetchSchematicPreviewData(schematic_id.value);
   throwIfStale(runId, signal);
-  resetStructureCaches();
-  const schematic_data = override ?? editor.value?.getPreview() ?? await fetchSchematicPreviewData(schematic_id.value)
-  throwIfStale(runId, signal);
-  const schematic_size = schematic_data.size
-  const totalVolume = schematic_size.width * schematic_size.height * schematic_size.length
-  const flatBlocks = schematic_data.blocks ?? [];
-  const palette = schematic_data.palette ?? [];
-  const validBlockCount = Math.floor(flatBlocks.length / 4);
-  const isLargeStructure = totalVolume >= LARGE_VOLUME_THRESHOLD || validBlockCount >= LARGE_BLOCK_THRESHOLD
-  if (isLargeStructure) {
-    once_threeD.value = true
+  const {width, height, length} = data.size;
+  const world = new BlockWorld([width, height, length]);
+  const palette = data.palette.map(state => world.registerState(state.id, state.properties));
+  const materialIds = data.palette.map(({id}) => id.includes(':') ? id : `minecraft:${id}`);
+  const perLayer = new Map<number, Map<string, number>>();
+  const totals = new Map<string, number>();
+  const tileEntities = new Map<string, unknown>();
+  for (const [i, te] of (data.tile_entities_list?.elements ?? []).entries()) {
+    const {x, y, z} = te.pos;
+    tileEntities.set(`${x},${y},${z}`, te.nbt);
+    if ((i + 1) % PARSE_SLICE_SIZE === 0) await yieldToUi(runId, signal);
   }
-  const structure = new BlockWorld([schematic_size.width, schematic_size.height, schematic_size.length])
-  const tile_entities_list = schematic_data.tile_entities_list
-
-  const nextTileEntities = new Map<string, any>();
-  if (tile_entities_list?.elements) {
-    for (let index = 0; index < tile_entities_list.elements.length; index += 1) {
-      const te = tile_entities_list.elements[index];
-      const { x, y, z } = te.pos;
-      const key = `${x},${y},${z}`;
-      nextTileEntities.set(key, te.nbt);
-      if (index > 0 && index % PARSE_SLICE_SIZE === 0) {
-        await yieldToUi(runId, signal);
-      }
-    }
-  }
-
-  progress.value = 0;
-  layerPalette = palette;
-  const layerCounts = new Map<number, number>();
-  const flatSliceSize = PARSE_SLICE_SIZE * 4;
-
-  for (let i = 0; i < flatBlocks.length; i += flatSliceSize) {
-    const chunkEnd = Math.min(i + flatSliceSize, flatBlocks.length);
-    for (let j = i; j < chunkEnd; j += 4) {
-      const layerY = flatBlocks[j + 1];
-      layerCounts.set(layerY, (layerCounts.get(layerY) || 0) + 1);
-    }
-
-    progress.value = Math.floor((i / Math.max(1, flatBlocks.length)) * 20);
-    await yieldToUi(runId, signal);
-  }
-
-  const nextLayers: Record<number, Int32Array> = {};
-  const layerOffsets = new Map<number, number>();
-  for (const [layerY, count] of layerCounts) {
-    nextLayers[layerY] = new Int32Array(count * 4);
-    layerOffsets.set(layerY, 0);
-  }
-
-  let processedBlocks = 0;
-  for (let i = 0; i < flatBlocks.length; i += flatSliceSize) {
-    const chunkEnd = Math.min(i + flatSliceSize, flatBlocks.length);
-    for (let j = i; j < chunkEnd; j += 4) {
-      const rx = flatBlocks[j];
-      const ry = flatBlocks[j + 1];
-      const rz = flatBlocks[j + 2];
-      const paletteIndex = flatBlocks[j + 3];
-      const state = palette[paletteIndex];
-      if (!state) continue;
-
-      const layerBlocks = nextLayers[ry];
-      const offset = layerOffsets.get(ry) ?? 0;
-      layerBlocks[offset] = rx;
-      layerBlocks[offset + 1] = ry;
-      layerBlocks[offset + 2] = rz;
-      layerBlocks[offset + 3] = paletteIndex;
-      layerOffsets.set(ry, offset + 4);
-
-      if (!isLargeStructure || !once_threeD.value) {
-        structure.addBlock([rx, ry, rz], state.id, state.properties || {});
-      }
-
-      processedBlocks += 1;
-    }
-
-    progress.value = 20 + Math.floor((processedBlocks / Math.max(1, validBlockCount)) * 80);
-    await yieldToUi(runId, signal);
-  }
-  throwIfStale(runId, signal);
-
-  layerMap.clear();
-  for (const [layerY, layerBlocks] of Object.entries(nextLayers)) {
-    layerMap.set(Number(layerY), layerBlocks);
-  }
-  tileEntitiesMap.value = nextTileEntities;
-  structure_l.value = structure;
-  size_l.value = [schematic_size.width, schematic_size.height, schematic_size.length];
-  layers.value = nextLayers;
-  materialOverview.value = (schematic_data.materials ?? [])
-      .map((material) => ({
-        id: material.id,
-        name: material.id.split(':').pop() || material.id,
-        count: material.count,
-      }))
-      .sort((a, b) => b.count - a.count);
-  progress.value = 100;
-}
-
-const updateStructure = async (
-  targetLayer: number,
-  runId: number = activeRunId,
-  signal?: AbortSignal,
-): Promise<LayerUpdateResult | undefined> => {
-  throwIfStale(runId, signal);
-  if (!size_l.value) return;
-  const activeChunkSize = Math.max(1, Math.floor(((structureRenderer.value as any)?.getChunkSize?.() ?? 16)));
-
-  if (once_threeD.value) {
-    cacheMode = 'single';
-    let cachedStructure = singleLayerStructureCache.get(targetLayer);
-    let cachedMaterials = singleLayerMaterialCache.get(targetLayer);
-
-    if (!cachedStructure || !cachedMaterials) {
-      const targetStructure = new BlockWorld([...size_l.value]);
-      const materialMap = new Map<string, number>();
-      await addLayerToStructure(targetStructure, targetLayer, materialMap, undefined, activeChunkSize, runId, signal);
-
-      cachedStructure = targetStructure;
-      cachedMaterials = toMaterialOverview(materialMap);
-
-      singleLayerStructureCache.set(targetLayer, cachedStructure);
-      singleLayerMaterialCache.set(targetLayer, cachedMaterials);
-
-      if (singleLayerStructureCache.size > MAX_SINGLE_LAYER_CACHE) {
-        const oldestKey = singleLayerStructureCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          singleLayerStructureCache.delete(oldestKey);
-          singleLayerMaterialCache.delete(oldestKey);
+  const flat = data.blocks;
+  for (let i = 0; i < flat.length; i += 4) {
+    const y = flat[i + 1], index = flat[i + 3];
+    if (palette[index]) {
+      const previous = world.setIndexedBlock([flat[i], y, flat[i + 2]], palette[index]);
+      const id = materialIds[index];
+      let counts = perLayer.get(y);
+      if (!counts) perLayer.set(y, counts = new Map());
+      if (previous) {
+        const oldId = previous.getName().toString();
+        for (const map of [counts, totals]) {
+          const remaining = map.get(oldId)! - 1;
+          if (remaining) map.set(oldId, remaining);
+          else map.delete(oldId);
         }
       }
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+      totals.set(id, (totals.get(id) ?? 0) + 1);
     }
-
-    const structureChanged = structure_l.value !== cachedStructure;
-    structure_l.value = cachedStructure;
-    materialOverview.value = cachedMaterials;
-    return { structureChanged };
-  }
-
-  if (cacheMode !== 'cumulative') {
-    cumulativeStructureCache = null;
-    cumulativeTopLayer = -1;
-    cumulativeMaterialMap = new Map<string, number>();
-  }
-  cacheMode = 'cumulative';
-
-  if (!cumulativeStructureCache || targetLayer < cumulativeTopLayer) {
-    const rebuilt = new BlockWorld([...size_l.value]);
-    const materialMap = new Map<string, number>();
-    for (let y = 0; y <= targetLayer; y++) {
-      await addLayerToStructure(rebuilt, y, materialMap, undefined, activeChunkSize, runId, signal);
-      if (y > 0 && y % 16 === 0) {
-        await yieldToUi(runId, signal);
-      }
+    if (i % (PARSE_SLICE_SIZE * 4) === 0) {
+      progress.value = Math.floor(50 * i / flat.length);
+      await yieldToUi(runId, signal);
     }
-    cumulativeStructureCache = rebuilt;
-    cumulativeTopLayer = targetLayer;
-    cumulativeMaterialMap = materialMap;
-
-    structure_l.value = cumulativeStructureCache;
-    materialOverview.value = toMaterialOverview(cumulativeMaterialMap);
-    return { structureChanged: true };
-  } else if (targetLayer > cumulativeTopLayer) {
-    const changedChunkKeys = new Set<string>();
-    for (let y = cumulativeTopLayer + 1; y <= targetLayer; y++) {
-      await addLayerToStructure(cumulativeStructureCache, y, cumulativeMaterialMap, changedChunkKeys, activeChunkSize, runId, signal);
-      if (y > 0 && y % 16 === 0) {
-        await yieldToUi(runId, signal);
-      }
-    }
-    cumulativeTopLayer = targetLayer;
-
-    structure_l.value = cumulativeStructureCache;
-    materialOverview.value = toMaterialOverview(cumulativeMaterialMap);
-    return {
-      structureChanged: false,
-      changedChunkPositions: Array.from(changedChunkKeys).map(key => key.split(',').map(Number) as [number, number, number]),
-    };
   }
+  fullWorld = world;
+  size_l.value = world.getSize();
+  countsByLayer = perLayer;
+  allCounts = totals;
+  tileEntitiesMap.value = tileEntities;
+  currentLayer.value = maxLayer.value;
+  sliceMode.value = width * height * length >= LARGE_VOLUME_THRESHOLD || flat.length / 4 >= LARGE_BLOCK_THRESHOLD ? 'single' : 'all';
+  progress.value = 50;
+};
 
-  structure_l.value = cumulativeStructureCache;
-  materialOverview.value = toMaterialOverview(cumulativeMaterialMap);
-
-  return { structureChanged: false };
-}
 const reloadRenderer = async (runId: number, signal: AbortSignal) => {
   throwIfStale(runId, signal);
   if (structureRenderer.value) return;
 
-  const structureCanvas = document.getElementById('structure-display') as HTMLCanvasElement;
+  const structureCanvas = canvasElement.value!;
   const webglOptions: WebGLContextAttributes & {desynchronized?: boolean} = {
-    preserveDrawingBuffer: true,
+    preserveDrawingBuffer: false,
     antialias: false,
     alpha: false,
     powerPreference: 'high-performance',
@@ -732,36 +522,23 @@ const reloadRenderer = async (runId: number, signal: AbortSignal) => {
       {
         atlasMipmaps: false,
         deferInitialBuild: true,
-        lazyUpload: false,
+        lazyUpload: true,
         maxPixelRatio: 1.25,
         versionTag: `mcstools@${schematicData.value.game_version ?? 'unknown'}`,
       }
   );
-  renderedStructureRef = structure_l.value ?? null;
-
-  let hoverAnimationFrame: number | null = null;
-  let lastHoverAnimationRedraw = 0;
-  const scheduleHoverAnimation = () => {
-    if (hoverAnimationFrame !== null || runId !== activeRunId) return;
-    const delay = Math.max(0, 33 - (performance.now() - lastHoverAnimationRedraw));
-    hoverAnimationFrame = window.setTimeout(() => {
-      hoverAnimationFrame = null;
-      lastHoverAnimationRedraw = performance.now();
-      if (runId === activeRunId && hoveredBlock.value) {
-        interactiveCanvas.value?.redraw();
-      }
-    }, delay);
-  };
 
   interactiveCanvas.value = new InteractiveCanvas(
       structureCanvas,
-      camera_l.value,
+      camera_l.value ?? resolveOrbitViewPreset(size_l.value, 'reset', {
+        aspectRatio: structureCanvas.clientWidth / Math.max(1, structureCanvas.clientHeight) || 1,
+      }),
       view => {
-        structureRenderer.value?.prepareFrame();
+        structureRenderer.value?.prepareFrame(canvasColor.value);
 
         structureRenderer.value?.drawStructure(view)
         structureRenderer.value?.drawSelectionHighlights(view)
-        structureRenderer.value?.drawGrid(view)
+        if (showGrid.value) structureRenderer.value?.drawGrid(view)
         if (editorVisible.value && editorRegion.value) {
           structureRenderer.value?.drawRegionBounds(view, editorRegion.value.min, editorRegion.value.max.map(n => n + 1) as Vec3);
         }
@@ -775,15 +552,16 @@ const reloadRenderer = async (runId: number, signal: AbortSignal) => {
         if (hoveredBlock.value) {
           const pos = hoveredBlock.value.pos;
           structureRenderer.value?.drawOutline(view, pos);
-          scheduleHoverAnimation();
         }
       },
       [size_l.value[0] / 2, size_l.value[1] / 2, size_l.value[2] / 2]
   );
   
-  let hoverThrottleTimer: number | null = null;
+  interactiveCanvas.value.setOrbitControls(orbitControls.value);
   let hoverClearTimer: number | null = null;
-  let pendingRayData: { rayOrigin: [number, number, number], rayDir: [number, number, number] } | null = null;
+  signal.addEventListener('abort', () => {
+    if (hoverClearTimer !== null) window.clearTimeout(hoverClearTimer);
+  }, {once: true});
 
   const clearHover = () => {
     hoverClearTimer = null;
@@ -800,16 +578,16 @@ const reloadRenderer = async (runId: number, signal: AbortSignal) => {
     hoverClearTimer = window.setTimeout(clearHover, 80);
   };
   
-  const processHover = () => {
-    hoverThrottleTimer = null;
+  // InteractiveCanvas already coalesces pointer moves into one hit test per frame.
+  interactiveCanvas.value.setBlockHoverHandler(rayData => {
     if (runId !== activeRunId) return;
     
-    if (!pendingRayData || !structure_l.value) {
+    if (!rayData || !structure_l.value) {
       scheduleClearHover();
       return;
     }
     
-    const { rayOrigin, rayDir } = pendingRayData;
+    const { rayOrigin, rayDir } = rayData;
     const hitBlock = raycastBlocks(rayOrigin, rayDir);
 
     if (!hitBlock) {
@@ -823,32 +601,10 @@ const reloadRenderer = async (runId: number, signal: AbortSignal) => {
     }
     
     const prevPos = hoveredBlock.value?.pos;
-    const newPos = hitBlock?.pos;
-    
-    const posChanged = !prevPos !== !newPos ||
-      (prevPos && newPos && (prevPos[0] !== newPos[0] || prevPos[1] !== newPos[1] || prevPos[2] !== newPos[2]));
-    
-    if (posChanged) {
+    if (!prevPos || hitBlock.pos.some((n, axis) => n !== prevPos[axis])) {
       hoveredBlock.value = hitBlock;
-      showBlockInfo.value = !!hitBlock;
+      showBlockInfo.value = true;
       interactiveCanvas.value?.redraw();
-    }
-  };
-  
-  interactiveCanvas.value.setBlockHoverHandler((rayData) => {
-    pendingRayData = rayData;
-    
-    if (!rayData) {
-      if (hoverThrottleTimer) {
-        cancelAnimationFrame(hoverThrottleTimer);
-        hoverThrottleTimer = null;
-      }
-      processHover();
-      return;
-    }
-    
-    if (!hoverThrottleTimer) {
-      hoverThrottleTimer = requestAnimationFrame(processHover);
     }
   });
   interactiveCanvas.value.setBlockClickHandler(ray => {
@@ -881,35 +637,49 @@ const highlightEditorMaterial = (id: string | null) => {
   void refreshSelectedMaterialHighlight();
 };
 
-const switchView = (viewType: ViewType) => {
-  currentView.value = viewType;
+const switchView = (id: ViewType) => {
+  const canvas = canvasElement.value, world = structure_l.value;
+  if (!canvas || !world || !interactiveCanvas.value) return;
+  currentView.value = id;
+  const [width, , length] = world.getSize();
+  const fit = resolveOrbitViewPreset([width, world.maxY - world.minY + 1, length], id === 'free' ? 'reset' : id,
+    {aspectRatio: canvas.clientWidth / Math.max(1, canvas.clientHeight) || 1});
+  fit.focus[1] += world.minY;
+  interactiveCanvas.value.setOrbitView(fit.xRotation, fit.yRotation, fit.viewDist, fit.focus);
+};
 
-  if (!interactiveCanvas.value) return;
+const focusRegion = () => {
+  const region = editorRegion.value, canvas = canvasElement.value;
+  if (!editorVisible.value || !region || !canvas || !interactiveCanvas.value) return;
+  const size = region.max.map((n, axis) => n - region.min[axis] + 1) as Vec3;
+  const fit = resolveOrbitViewPreset(size, currentView.value === 'free' ? 'reset' : currentView.value,
+    {aspectRatio: canvas.clientWidth / Math.max(1, canvas.clientHeight) || 1});
+  const focus = fit.focus.map((n, axis) => n + region.min[axis]) as Vec3;
+  interactiveCanvas.value.setOrbitView(fit.xRotation, fit.yRotation, fit.viewDist, focus);
+};
 
-  const cam = interactiveCanvas.value as any;
-
-  const maxDist = Math.max(...size_l.value) * 2;
-  const focus: [number, number, number] = [
-    size_l.value[0] / 2,
-    size_l.value[1] / 2,
-    size_l.value[2] / 2,
-  ];
-
-  switch (viewType) {
-    case 'front':
-      cam.setOrbitView(0, 0, maxDist / 2, focus);
-      break;
-    case 'side':
-      cam.setOrbitView(0, Math.PI / 2, maxDist / 2, focus);
-      break;
-    case 'top':
-      cam.setOrbitView(Math.PI / 2, 0, maxDist / 2, focus);
-      break;
-    case 'free':
-      cam.redraw();
-      break;
-  }
-}
+const toggleMaterials = () => {
+  showMaterialList.value = editorVisible.value || !showMaterialList.value;
+  editorVisible.value = false;
+};
+const onPreviewKey = (event: KeyboardEvent) => {
+  const target = event.target as HTMLElement;
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+      target.closest('input, textarea, select, [contenteditable=true], [role=dialog], .v-overlay__content, .viewer-panel.editor-panel') ||
+      loading_threeD.value || exportingObjPackage.value || !fullWorld) return;
+  const key = event.key.toLowerCase();
+  if (key === 'escape' && previewFullscreen.value && !document.fullscreenElement) previewFullscreen.value = false;
+  else if (key === 'f' && event.shiftKey) void togglePreviewFullscreen();
+  else if (event.shiftKey) return;
+  else if (/^[0-4]$/.test(key)) switchView(views[Number(key)].id);
+  else if (key === '[' || key === ']') setLayer(currentLayer.value + (key === '[' ? -1 : 1));
+  else if (key === '\\') setMode('all');
+  else if (key === 'l') setMode(sliceModes[(sliceModes.indexOf(sliceMode.value) + 1) % 3]);
+  else if (key === 'b') toggleMaterials();
+  else if (key === 'f') focusRegion();
+  else return;
+  event.preventDefault();
+};
 
 const requestPreviewRedraw = () => {
   requestAnimationFrame(() => {
@@ -918,10 +688,11 @@ const requestPreviewRedraw = () => {
   });
 };
 
-const getPreviewElement = () => document.getElementById('structure-preview-pane') as HTMLElement | null;
+const getPreviewElement = () => previewShell.value;
 
 const syncPreviewFullscreen = () => {
   const element = getPreviewElement();
+  if (!componentActive.value) return;
   previewFullscreen.value = !!element && document.fullscreenElement === element;
   requestPreviewRedraw();
 };
@@ -949,10 +720,18 @@ const togglePreviewFullscreen = async () => {
   }
 };
 
+const captureView = () => size_l.value && interactiveCanvas.value ? {
+  source: schematic_id.value, size: [...size_l.value], mode: sliceMode.value, layer: currentLayer.value,
+  view: currentView.value, camera: interactiveCanvas.value.getCameraState(),
+  search: materialSearch.value, material: selectedMaterialId.value,
+} : null;
+let suspendedView: ReturnType<typeof captureView> = null;
+
 const prepareCurrentSchematic = async () => {
   destroyData();
   if (!componentActive.value || !schematicData.value || schematic_id.value === undefined) return;
-  if (editor.value?.getPreview()) { await loadInit(); return; }
+  if (suspendedView && suspendedView.source !== schematic_id.value) suspendedView = null;
+  if (suspendedView || editor.value?.getPreview()) { await loadInit(); return; }
   let size = schematicData.value.sizes
   const [length, width, height] = size.split(',').map(Number);
   if (length * width * height >= LARGE_VOLUME_THRESHOLD) sureLoading.value = true
@@ -966,7 +745,10 @@ onMounted(async () => {
 
 let wasDeactivated = false;
 onDeactivated(() => {
+  suspendedView = captureView() ?? suspendedView;
   componentActive.value = false;
+  previewFullscreen.value = false;
+  exportMenu.value = false;
   wasDeactivated = true;
   destroyData();
 });
@@ -976,39 +758,38 @@ onActivated(() => {
 });
 
 const loadInit = async (override?: SchematicPreviewData, propagateError = false) => {
+  const restore = override ? captureView() : suspendedView;
   const {runId, signal} = startPreviewTask();
   try {
     resetViewData();
     loading_threeD.value = true;
     await loadStructure(runId, signal, override);
     throwIfStale(runId, signal);
-    lastAppliedLayer = -1;
-    lastAppliedSingleLayerMode = false;
-    currentLayer.value = size_l.value[1] - 1;
-    if (size_l.value[0] * size_l.value[1] * size_l.value[2] >= LARGE_VOLUME_THRESHOLD) {
-      once_threeD.value = true;
-      toast.info($t('toolsThreeD.largeSizeSingleLayer'), {timeout: 3000})
+    if (restore && size_l.value?.every((n, axis) => n === restore.size[axis])) {
+      sliceMode.value = restore.mode;
+      currentLayer.value = restore.layer;
+      currentView.value = restore.view;
+      camera_l.value = restore.camera;
+      materialSearch.value = restore.search;
+      selectedMaterialId.value = restore.material;
     }
+    structure_l.value = layerView();
+    materialCounts.value = materialsInView(structure_l.value);
     await reloadRenderer(runId, signal);
     throwIfStale(runId, signal);
-
-    if (once_threeD.value) {
-      await applyLayerToRenderer(currentLayer.value, runId, signal);
-    } else {
-      const renderer = structureRenderer.value;
-      if (renderer) {
-        await renderer.updateStructureBuffersProgressiveAsync(undefined, MESH_BUILD_SLICE_SIZE, signal, () => {
-          interactiveCanvas.value?.redraw();
-        });
-        renderedStructureRef = structure_l.value ?? null;
+    if (!camera_l.value) switchView('free');
+    await structureRenderer.value!.updateStructureBuffersProgressiveAsync(undefined, MESH_BUILD_SLICE_SIZE, signal,
+      (built, total) => {
+        if (total) progress.value = 50 + Math.round(50 * built / total);
         interactiveCanvas.value?.redraw();
-      }
-    }
-
+      });
+    progress.value = 100;
     throwIfStale(runId, signal);
-    if (editorVisible.value && editorHighlightId) {
-      selectedMaterialId.value = editorHighlightId;
-      await refreshSelectedMaterialHighlight();
+
+    suspendedView = null;
+    if (editorVisible.value && editorHighlightId) selectedMaterialId.value = editorHighlightId;
+    if (selectedMaterialId.value) {
+      await refreshSelectedMaterialHighlight(runId, signal);
       throwIfStale(runId, signal);
     }
   }catch (e) {
@@ -1023,14 +804,9 @@ const loadInit = async (override?: SchematicPreviewData, propagateError = false)
   }
 }
 const applyEditorPreview = (preview: SchematicPreviewData) => loadInit(preview, true);
-watch(currentLayer, (newVal) => {
-  scheduleLayerUpdate(newVal);
-});
-
-
-watch(once_threeD, () => {
-  scheduleLayerUpdate(currentLayer.value);
-});
+watch([currentLayer, sliceMode], scheduleLayerUpdate, {flush: 'sync'});
+watch(orbitControls, value => interactiveCanvas.value?.setOrbitControls(value));
+watch(showGrid, () => interactiveCanvas.value?.redraw());
 
 watch(schematic_id, () => {
   void prepareCurrentSchematic();
@@ -1043,15 +819,22 @@ const resetViewData = () => {
   clearSelectedMaterialHighlight(true, false);
   structureRenderer.value?.dispose();
   interactiveCanvas.value?.dispose?.();
-  resetStructureCaches();
+  fullWorld = null;
+  countsByLayer = new Map();
+  allCounts = new Map();
+  materialCounts.value = new Map();
+  materialSearch.value = '';
+  tileEntitiesMap.value = new Map();
+  if (layerFrame) cancelAnimationFrame(layerFrame);
+  layerFrame = 0;
+  busySlice.value = false;
   loading_threeD.value = false;
-  layerPalette = [];
-  layers.value = {};
-  layerMap.clear();
   structure_l.value = undefined;
   size_l.value = undefined;
   camera_l.value = undefined;
-  once_threeD.value = false;
+  sliceMode.value = 'all';
+  currentView.value = 'free';
+  sureLoading.value = false;
   currentLayer.value = 0;
   structureRenderer.value = null;
   interactiveCanvas.value = null;
@@ -1060,37 +843,39 @@ const resetViewData = () => {
 
 const destroyData = () => {
   abortPreviewTask();
-  pendingLayerTarget = null;
-  layerUpdateScheduled = false;
-  layerUpdateInProgress = false;
   resetViewData();
 }
 
 const exportCurrentView = async () => {
-  const canvas = document.getElementById('structure-display') as HTMLCanvasElement;
-  if (!canvas) {
+  const canvas = canvasElement.value;
+  const camera = interactiveCanvas.value;
+  if (exportingView.value) return;
+  if (!canvas || !camera || gl_ctx.value?.isContextLost()) {
     toast.error($t('toolsThreeD.viewsNotReady'), { timeout: 3000 });
     return;
   }
 
   try {
     exportingView.value = true;
-
+    const view = currentView.value;
+    // Capture in the same task as the draw, before WebGL presents and discards the buffer.
+    camera.renderImmediately();
     const exportCanvas = document.createElement('canvas');
     exportCanvas.width = canvas.width;
     exportCanvas.height = canvas.height + 120;
 
     const ctx = exportCanvas.getContext('2d')!;
 
-    ctx.fillStyle = '#f5f5f5';
+    ctx.fillStyle = `rgb(${canvasColor.value.map(value => Math.round(value * 255)).join(',')})`;
     ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
 
-    ctx.fillStyle = '#000';
+    ctx.fillStyle = theme.current.value.dark ? '#edf4f0' : '#141a17';
     ctx.font = 'bold 24px Arial';
 
     if (!exportdata.value) {
       let viewName = '';
-      switch (currentView.value) {
+      switch (view) {
+        case 'isometric': viewName = $t('toolsThreeD.isometricView'); break;
         case 'front': viewName = $t('toolsThreeD.frontView'); break;
         case 'side':  viewName = $t('toolsThreeD.sideView');  break;
         case 'top':   viewName = $t('toolsThreeD.topView');   break;
@@ -1113,11 +898,17 @@ const exportCurrentView = async () => {
 
     ctx.drawImage(canvas, 0, 120);
 
-    const dataUrl = exportCanvas.toDataURL('image/png');
+    const png = await new Promise<Blob | null>(resolve => exportCanvas.toBlob(resolve, 'image/png'));
+    if (!png) throw new Error($t('desktop.encodePng'));
+    const url = URL.createObjectURL(png);
     const link = document.createElement('a');
-    link.download = `structure-${currentView.value}-${Date.now()}.png`;
-    link.href = dataUrl;
-    link.click();
+    link.download = `structure-${view}-${Date.now()}.png`;
+    link.href = url;
+    try {
+      link.click();
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
 
     toast.success($t('toolsThreeD.exportSuccess'), { timeout: 3000 });
 
@@ -1132,7 +923,7 @@ const exportCurrentView = async () => {
 const getObjExportBaseName = () => {
   const sourceName = schematicData.value?.name || `structure_${schematic_id.value}`;
   const maxLayer = size_l.value ? Math.max(0, size_l.value[1] - 1) : currentLayer.value;
-  const layerSuffix = once_threeD.value
+  const layerSuffix = sliceMode.value === 'single'
     ? `layer_${currentLayer.value}`
     : (currentLayer.value >= maxLayer ? 'full' : `to_layer_${currentLayer.value}`);
   return `${sourceName}_${layerSuffix}`;
@@ -1145,7 +936,7 @@ const exportCurrentStructureObjPackage = async () => {
   const gl = gl_ctx.value;
   const resources = blockResources.value ? ensureThreeDBlocksResources(blockResources.value) : null;
 
-  if (!world || !gl || !resources || loading_threeD.value) {
+  if (!world || !gl || !resources || loading_threeD.value || busySlice.value) {
     toast.error($t('toolsThreeD.objExportNoStructure'), {timeout: 3000});
     return;
   }
@@ -1216,150 +1007,82 @@ onBeforeUnmount(async () => {
 </script>
 
 <template>
-  <v-row no-gutters class="container">
-    <v-col v-if="showMaterialList || editorOpened" v-show="showMaterialList || editorVisible" :cols="editorVisible ? 4 : 3">
-      <BlueprintEditor v-if="editorOpened && schematic_id !== undefined" v-show="editorVisible" ref="editor"
+  <section id="structure-preview-pane" ref="previewShell" class="preview-shell"
+    :class="{'preview-pane-fullscreen': previewFullscreen}" tabindex="-1" @keydown="onPreviewKey"
+    @touchstart.stop @touchmove.stop @touchend.stop @touchcancel.stop>
+    <div class="top-controls" role="toolbar" :aria-label="$t('toolsThreeD.preview')">
+      <div class="panel-switch">
+        <v-btn prepend-icon="mdi-format-list-bulleted" size="small" variant="text" :active="showMaterialList && !editorVisible"
+          :aria-pressed="showMaterialList && !editorVisible" :title="`${$t(showMaterialList && !editorVisible ? 'toolsThreeD.hideMaterialList' : 'toolsThreeD.showMaterialList')} (B)`"
+          :aria-label="$t(showMaterialList && !editorVisible ? 'toolsThreeD.hideMaterialList' : 'toolsThreeD.showMaterialList')" @click="toggleMaterials">{{ $t('desktop.previewMaterials') }}</v-btn>
+        <v-btn size="small" variant="text" prepend-icon="mdi-vector-square-edit"
+          :aria-pressed="editorVisible" @click="toggleEditor">{{ editorModified ? $t('desktop.editedCopy') + ' *' : $t('desktop.edit') }}</v-btn>
+      </div>
+      <div class="toolbar-spacer"></div>
+      <v-btn :icon="orbitControls ? 'mdi-orbit-variant' : 'mdi-airplane'" density="comfortable" variant="text"
+        :title="$t(orbitControls ? 'toolsThreeD.orbitMode' : 'toolsThreeD.flyMode')"
+        :aria-label="$t(orbitControls ? 'toolsThreeD.orbitMode' : 'toolsThreeD.flyMode')" :aria-pressed="orbitControls" @click="orbitControls = !orbitControls"/>
+      <div class="view-presets" role="group" :aria-label="$t('toolsThreeD.freeView')">
+        <v-btn v-for="(view, index) in views" :key="view.id" :icon="view.icon" :title="`${$t('toolsThreeD.' + view.label)} (${index})`"
+          :aria-label="$t('toolsThreeD.' + view.label)" :aria-pressed="currentView === view.id"
+          :active="currentView === view.id" color="primary" density="comfortable" variant="text" @click="switchView(view.id)"/>
+      </div>
+      <v-btn v-if="editorVisible && editorRegion" icon="mdi-target" density="comfortable" variant="text"
+        :title="`${$t('toolsThreeD.focusSelection')} (F)`" :aria-label="$t('toolsThreeD.focusSelection')" @click="focusRegion"/>
+      <span class="control-divider"></span>
+      <v-btn icon="mdi-grid" density="comfortable" variant="text" :active="showGrid" :aria-pressed="showGrid"
+        :title="$t('toolsThreeD.grid')" :aria-label="$t('toolsThreeD.grid')" @click="showGrid = !showGrid"/>
+      <div class="toolbar-spacer"></div>
+      <v-menu :attach="previewShell ?? false" location="bottom end" :close-on-content-click="false" v-model="exportMenu">
+        <template #activator="{props}">
+          <v-btn v-bind="props" size="small" prepend-icon="mdi-download-outline" color="primary" append-icon="mdi-chevron-down" variant="tonal"
+            :disabled="loading_threeD || busySlice || !structure_l">{{ $t('toolsThreeD.exportMenu') }}</v-btn>
+        </template>
+        <v-list density="compact">
+          <v-list-item><v-checkbox-btn v-model="exportdata" :label="$t('toolsThreeD.annotation')"/></v-list-item>
+          <v-list-item prepend-icon="mdi-image-outline" :title="$t('toolsThreeD.exportView')" :disabled="exportingView || busySlice"
+            @click="exportMenu = false; exportCurrentView()"/>
+          <v-list-item prepend-icon="mdi-cube-send" :title="$t('toolsThreeD.exportObjPackage')" :disabled="exportingObjPackage || busySlice"
+            @click="exportMenu = false; exportCurrentStructureObjPackage()"/>
+        </v-list>
+      </v-menu>
+      <v-btn :icon="previewFullscreen ? 'mdi-fullscreen-exit' : 'mdi-fullscreen'" density="comfortable" variant="text"
+        :title="`${$t(previewFullscreen ? 'desktop.exitFullscreen' : 'desktop.fullscreen')} (Shift + F)`"
+        :aria-label="$t(previewFullscreen ? 'desktop.exitFullscreen' : 'desktop.fullscreen')" @click="togglePreviewFullscreen"/>
+    </div>
+    <div class="viewer-body">
+      <aside v-if="showMaterialList || editorOpened" v-show="showMaterialList || editorVisible"
+        class="viewer-panel" :class="{'editor-panel': editorVisible}">
+        <v-defaults-provider :defaults="previewFullscreen ? {VMenu: {attach: previewShell}, VDialog: {attach: previewShell}, VTooltip: {attach: previewShell}} : {}">
+          <BlueprintEditor v-if="editorOpened && schematic_id !== undefined" v-show="editorVisible" ref="editor"
         :source-id="schematic_id" :apply-preview="applyEditorPreview" :inactive="!componentActive"
         @region="editorRegion = $event" @highlight="highlightEditorMaterial" @pick-mode="editorPickMode = $event"
         @work-plane="editorWorkPlane = $event" @drag-mode="editorDragMode = $event" @view="switchView" @modified="editorModified = $event"/>
-      <v-container v-show="showMaterialList && !editorVisible" style="max-height: 100vh; overflow-y: auto;">
-        <v-list lines="two" class="scrollable-list">
-          <v-list-item
-            v-for="material in materialOverview"
-            :key="material.id"
-            class="material-item d-flex justify-space-between"
-            :class="{ 'material-item-selected': selectedMaterialId === material.id }"
-            @click="toggleMaterialHighlight(material.id); editor?.selectMaterial(material.id)"
-          >
-            <template #prepend>
-              <v-avatar size="40" rounded="0" class="mr-2 avatar-bg">
-                <img :src="getIconUrl(material.id)" :alt="material.id">
-              </v-avatar>
+        </v-defaults-provider>
+        <div v-if="showMaterialList && !editorVisible" class="material-panel">
+          <v-text-field v-model="materialSearch" :placeholder="$t('toolsThreeD.searchMaterials')" :aria-label="$t('toolsThreeD.searchMaterials')"
+            prepend-inner-icon="mdi-magnify" variant="outlined" density="compact" hide-details clearable @click:clear="materialSearch = ''"/>
+          <v-virtual-scroll v-if="materialOverview.length" :items="materialOverview" :item-height="58" item-key="id" class="scrollable-list">
+            <template #default="{item}">
+              <v-list-item class="material-item" :class="{'material-item-selected': selectedMaterialId === item.id}"
+                :aria-pressed="selectedMaterialId === item.id" @click="toggleMaterialHighlight(item.id); editor?.selectMaterial(item.id)">
+                <template #prepend><img class="material-icon" :src="getIconUrl(item.id)" alt="" loading="lazy" decoding="async"></template>
+                <v-list-item-title :title="item.name">{{ item.name }}</v-list-item-title>
+                <v-list-item-subtitle :title="item.id">{{ item.id.replace(/^minecraft:/, '') }}</v-list-item-subtitle>
+                <template #append><span class="material-count">{{ item.count.toLocaleString() }}</span></template>
+              </v-list-item>
             </template>
-
-            <v-list-item-title class="material-name">
-              {{ material.name }}
-            </v-list-item-title>
-
-            <v-list-item-subtitle class="material-info">
-              ID: {{ material.id }}
-            </v-list-item-subtitle>
-
-            <template #append>
-              <v-chip
-                size="small"
-                :color="selectedMaterialId === material.id ? 'amber-darken-2' : 'blue'"
-                class="ml-2"
-              >
-                <v-icon start icon="mdi-cube"></v-icon>
-                {{ material.count }}
-              </v-chip>
-            </template>
-          </v-list-item>
-        </v-list>
-      </v-container>
-
-    </v-col>
-
-    <v-col :cols="editorVisible ? 8 : showMaterialList ? 9 : 12" class="preview-column">
-      <div
-        id="structure-preview-pane"
-        class="preview-pane"
-        :class="{ 'preview-pane-fullscreen': previewFullscreen }"
-      >
-      <canvas class="gpu-canvas" id="structure-display" width="1150" height="800"></canvas>
-
-      <div class="top-controls">
-        <v-btn size="small" :color="editorVisible ? 'primary' : undefined" variant="tonal" prepend-icon="mdi-vector-square-edit" @click="toggleEditor">{{ editorModified ? $t('desktop.editedCopy') + ' *' : $t('desktop.edit') }}</v-btn>
-        <v-btn
-          :icon="showMaterialList ? 'mdi-chevron-left' : 'mdi-chevron-right'"
-          variant="text"
-          @click="showMaterialList = !showMaterialList"
-          :title="showMaterialList ? $t('toolsThreeD.hideMaterialList') : $t('toolsThreeD.showMaterialList')"
-        ></v-btn>
-
-        <v-btn
-          :icon="previewFullscreen ? 'mdi-fullscreen-exit' : 'mdi-fullscreen'"
-          variant="text"
-          @click="togglePreviewFullscreen"
-          :title="previewFullscreen ? $t('desktop.exitFullscreen') : $t('desktop.fullscreen')"
-        ></v-btn>
-
-        <v-btn-toggle
-          v-model="currentView"
-          mandatory
-          color="primary"
-          density="compact"
-          class="ml-2"
-        >
-          <v-btn value="free" size="small">
-            <v-icon>mdi-rotate-3d-variant</v-icon>
-            <v-tooltip activator="parent" location="bottom">{{$t('toolsThreeD.freeView')}}</v-tooltip>
-          </v-btn>
-          <v-btn value="front" size="small" @click="switchView('front')">
-            <v-icon>mdi-arrow-left-right</v-icon>
-            <v-tooltip activator="parent" location="bottom">{{$t('toolsThreeD.frontView')}}</v-tooltip>
-          </v-btn>
-          <v-btn value="side" size="small" @click="switchView('side')">
-            <v-icon>mdi-arrow-up-down</v-icon>
-            <v-tooltip activator="parent" location="bottom">{{$t('toolsThreeD.sideView')}}</v-tooltip>
-          </v-btn>
-          <v-btn value="top" size="small" @click="switchView('top')">
-            <v-icon>mdi-arrow-all</v-icon>
-            <v-tooltip activator="parent" location="bottom">{{$t('toolsThreeD.topView')}}</v-tooltip>
-          </v-btn>
-        </v-btn-toggle>        
-        <v-checkbox
-            class="export-checkbox"
-            :label="$t('toolsThreeD.annotation')"
-            v-model="exportdata"
-        ></v-checkbox>
-        <v-btn
-          color="success"
-          variant="outlined"
-          prepend-icon="mdi-download"
-          :loading="exportingView"
-          @click="exportCurrentView"
-          class="ml-2"
-          size="small"
-        >
-          {{$t('toolsThreeD.exportView')}}
-        </v-btn>
-        <v-btn
-          color="secondary"
-          variant="outlined"
-          prepend-icon="mdi-cube-send"
-          :loading="exportingObjPackage"
-          :disabled="loading_threeD || !structure_l || !gl_ctx"
-          @click="exportCurrentStructureObjPackage"
-          class="ml-2"
-          size="small"
-        >
-          {{$t('toolsThreeD.exportObjPackage')}}
-        </v-btn>
-      </div>
-
-      <!-- 右侧滑块控制 -->
-      <div class="slider-container">
-        <input
-            type="range"
-            class="vertical-slider"
-            v-model.number="currentLayer"
-            :min="0"
-            :max="size_l ? size_l[1] - 1 : 0"
-        />
-        <div class="layer-indicator">{{$t('toolsThreeD.currentLayer')}}: {{ currentLayer }}</div>
-
-        <v-switch
-          class="ml-4"
-          v-model="once_threeD"
-          :label="$t('toolsThreeD.singleLayer')"
-          color="green"
-          density="compact"
-          :hint="$t('toolsThreeD.singleLayerHint')"
-          persistent-hint
-        ></v-switch>
-      </div>
+          </v-virtual-scroll>
+          <p v-else-if="!loading_threeD" class="pa-3 text-center ui-muted">{{ $t('toolsThreeD.noMaterials') }}</p>
+          <div v-if="!loading_threeD && size_l" class="material-foot ui-muted">
+            <span>{{ $t('desktop.materialCount', {count: materialOverview.length}) }}</span>
+            <span>{{ size_l.join(' × ') }}</span>
+          </div>
+        </div>
+      </aside>
+      <div class="preview-pane">
+        <canvas class="gpu-canvas" id="structure-display" ref="canvasElement" tabindex="0"
+          :aria-label="$t('toolsThreeD.preview')"></canvas>
 
       <div v-if="loading_threeD" class="loading-overlay">
         <div class="loader">
@@ -1402,7 +1125,7 @@ onBeforeUnmount(async () => {
         <div class="loader">
           <v-alert
               variant="tonal"
-              color="red"
+              color="warning"
               icon="mdi-information-outline"
               class="mt-4 monospace-font"
           >
@@ -1411,7 +1134,7 @@ onBeforeUnmount(async () => {
           <div class="button-group">
             <v-btn
                 density="default"
-                color="blue"
+                color="primary"
                 variant="outlined"
                 prepend-icon="mdi-reload-alert"
                 @click="sureLoading = false;loadInit()"
@@ -1432,7 +1155,7 @@ onBeforeUnmount(async () => {
           <v-avatar size="32" rounded="0" class="mr-2">
             <img :src="getIconUrl(hoveredBlock.id)" :alt="hoveredBlock.id">
           </v-avatar>
-          {{ hoveredBlock.id.split(':').pop() }}
+          {{ materialName(hoveredBlock.id, locale) }}
         </v-card-title>
         <v-card-text class="py-2">
           <div><strong>{{ $t('toolsThreeD.blockId') }}:</strong> {{ hoveredBlock.id }}</div>
@@ -1463,68 +1186,106 @@ onBeforeUnmount(async () => {
       </v-card>
 
       </div>
-    </v-col>
-  </v-row>
+    </div>
+    <fieldset class="layer-controls" :disabled="loading_threeD || !structure_l || exportingObjPackage">
+      <div class="slice-modes" role="group" :aria-label="$t('toolsThreeD.currentLayer')">
+        <button v-for="mode in sliceModes" :key="mode" type="button" :aria-pressed="sliceMode === mode"
+          @click="setMode(mode)">{{ $t('toolsThreeD.slice_' + mode) }}</button>
+      </div>
+      <button type="button" class="layer-step" :title="$t('toolsThreeD.previousLayer')" :aria-label="$t('toolsThreeD.previousLayer')"
+        :disabled="currentLayer <= 0" @click="setLayer(currentLayer - 1)"><v-icon icon="mdi-chevron-left"/></button>
+      <input type="range" class="layer-slider" min="0" :max="maxLayer" :value="currentLayer" :aria-label="$t('toolsThreeD.currentLayer')"
+        @input="setLayer(Number(($event.target as HTMLInputElement).value))">
+      <button type="button" class="layer-step" :title="$t('toolsThreeD.nextLayer')" :aria-label="$t('toolsThreeD.nextLayer')"
+        :disabled="currentLayer >= maxLayer" @click="setLayer(currentLayer + 1)"><v-icon icon="mdi-chevron-right"/></button>
+      <output class="layer-indicator">Y {{ currentLayer }} / {{ maxLayer }}</output>
+    </fieldset>
+  </section>
 </template>
 
 <style scoped>
-.container {
-  display: flex;
-  height: 100vh;
-  width: 100%;
-}
-
-.preview-column {
-  min-width: 0;
-}
-
-.preview-pane {
+.preview-shell {
   position: relative;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
   width: 100%;
-  height: 100vh;
+  height: 100%;
+  min-width: 0;
   overflow: hidden;
-  background: #f5f5f5;
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
 }
-
-.preview-pane-fullscreen {
+.preview-pane-fullscreen, .preview-shell:fullscreen {
   position: fixed;
   inset: 0;
   z-index: 3000;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100dvh;
 }
-
-.preview-pane:fullscreen {
-  width: 100vw;
-  height: 100vh;
-  background: #f5f5f5;
+.top-controls, .layer-controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px var(--ui-gap);
+  min-width: 0;
 }
-
-.gpu-canvas {
-  image-rendering: crisp-edges;
-  touch-action: none;
+.top-controls {
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
 }
-
-#structure-display {
-  aspect-ratio: 1150 / 800;
-  width: min(100%, 1150px);
-  height: auto;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  box-shadow: 0 0 10px rgba(0,0,0,0.1);
+.top-controls > *, .view-presets > *, .panel-switch > * { flex-shrink: 0; }
+.top-controls .v-btn { min-height: 32px; border-radius: 7px; }
+.top-controls .v-btn--icon { height: 33px; width: 33px; font-size: .84rem; }
+.panel-switch { display: flex; gap: 3px; }
+.panel-switch .v-btn { padding-inline: 11px; color: var(--ui-muted); }
+.panel-switch .v-btn[aria-pressed=true] { color: var(--ui-accent); background-color: var(--ui-tint); }
+.top-controls .v-btn[aria-pressed=true] :deep(.v-btn__overlay) { opacity: 0; }
+.control-divider { width: 1px; height: 20px; margin: 0 4px; background: rgba(var(--v-border-color), var(--v-border-opacity)); }
+.view-presets, .slice-modes { display: flex; gap: 2px; align-items: center; }
+.view-presets { background: var(--ui-soft); border-radius: 9px; padding: 3px; }
+.view-presets .v-btn { color: var(--ui-muted) !important; border-radius: 8px; }
+.view-presets .v-btn[aria-pressed=true] { color: var(--ui-accent) !important; background: var(--ui-card); box-shadow: 0 1px 4px #0d261821, 0 0 0 1px var(--ui-rule); }
+.toolbar-spacer { flex: 1 0 4px; }
+.viewer-body { position: relative; display: flex; min-height: 0; flex: 1; }
+.viewer-panel {
+  flex: 0 0 clamp(246px, 23%, 336px);
+  min-width: 0;
+  overflow: auto;
+  background: rgb(var(--v-theme-surface));
+  border-inline-end: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
 }
-
-.preview-pane-fullscreen #structure-display,
-.preview-pane:fullscreen #structure-display {
-  width: min(100vw, calc(100vh * 1.4375));
-  height: min(100vh, calc(100vw / 1.4375));
-  max-width: none;
-  max-height: none;
-  box-shadow: none;
+.viewer-panel.editor-panel { flex-basis: clamp(300px, 33%, 400px); }
+.material-panel { height: 100%; display: flex; flex-direction: column; padding: 14px 0 0; }
+.material-panel > .v-input { flex: 0 0 auto; margin: 0 12px; }
+.material-foot { display: flex; flex-wrap: wrap; font-size: .825rem; gap: 6px; justify-content: space-between; margin-top: auto; border-top: 1px solid var(--ui-line); padding: 12px 14px; }
+.scrollable-list { flex: 1; min-height: 0; margin-top: 10px; padding-inline: 7px; }
+.material-item { height: 58px; padding-inline: 6px; border-inline-start: 3px solid transparent; border-radius: 7px; }
+.material-item .v-list-item-title { font-size: .93rem; font-weight: 550; }
+.material-item .v-list-item-subtitle { font-size: .8rem; white-space: nowrap; text-overflow: ellipsis; display: block; overflow: hidden; }
+.material-item-selected { background: rgba(var(--v-theme-primary), .12); border-inline-start-color: rgb(var(--v-theme-primary)); }
+.material-icon { width: 28px; height: 28px; object-fit: contain; image-rendering: pixelated; margin-inline-end: 8px; }
+.material-count, .layer-indicator { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.material-count { padding: 2px 6px; margin-left: 3px; border-radius: 6px; background: var(--ui-soft); font-size: .84rem; }
+.preview-pane { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--ui-soft); }
+.gpu-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+.gpu-canvas:focus:not(:focus-visible) { outline: none; }
+.gpu-canvas:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+.layer-controls { border: 0; border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity)); }
+.slice-modes { background: var(--ui-soft); border-radius: 9px; padding: 3px; }
+.slice-modes button { padding: 5px 14px; border-radius: 6px; white-space: nowrap; font-size: .86rem; color: var(--ui-muted); font-weight: 550; }
+.slice-modes button[aria-pressed=true] { background: var(--ui-card); color: var(--ui-accent); box-shadow: 0 1px 4px #0d261821, 0 0 0 1px var(--ui-rule); }
+.layer-slider { flex: 1; min-width: 35px; accent-color: var(--ui-accent); cursor: pointer; }
+.layer-indicator { font-size: .875rem; }
+.layer-step { width: 32px; height: 32px; border-radius: 7px; }
+.layer-step:enabled:hover { background: var(--ui-tint); color: var(--ui-accent); }
+.layer-controls button:disabled, .layer-controls:disabled { opacity: .55; }
+@media (max-width: 719px) {
+  .viewer-panel, .viewer-panel.editor-panel { position: absolute; inset: 0 auto 0 0; width: min(84%, 320px); z-index: 2; }
+  .top-controls, .layer-controls { padding-inline: 6px; }
+  .layer-controls { flex-wrap: wrap; }
+  .slice-modes button { padding-inline: 5px; }
 }
 
 @keyframes spin {
@@ -1532,46 +1293,19 @@ onBeforeUnmount(async () => {
   100% { transform: rotate(360deg); }
 }
 
-.top-controls {
-  position: absolute;
-  left: 20px;
-  top: 20px;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  z-index: 100;
-  max-width: calc(100% - 40px);
-  background: rgba(255, 255, 255, 0.9);
-  padding: 8px;
-  border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-}
-
-.slider-container {
-  position: absolute;
-  right: 20px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 15px;
-  z-index: 100;
-}
 
 .spinner {
   width: 40px;
   height: 40px;
-  border: 4px solid #f3f3f3;
-  border-top: 4px solid #3498db;
+  border: 4px solid var(--ui-line);
+  border-top: 4px solid var(--ui-accent);
   border-radius: 50%;
   animation: spin 1s linear infinite;
 }
 
 .export-progress-overlay {
   z-index: 260;
-  background: rgba(245, 247, 250, 0.86);
+  background: rgba(var(--v-theme-surface), .86);
 }
 
 .export-progress-card {
@@ -1581,7 +1315,7 @@ onBeforeUnmount(async () => {
   width: min(520px, calc(100vw - 40px));
   padding: 24px 28px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.96);
+  background: rgba(var(--v-theme-surface), .96);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
 }
 
@@ -1626,82 +1360,23 @@ onBeforeUnmount(async () => {
   word-break: break-word;
 }
 
-.vertical-slider {
-  writing-mode: bt-lr;
-  -webkit-appearance: slider-vertical;
-  appearance: slider-vertical;
-  width: 8px;
-  height: 200px;
-  background: rgba(255, 255, 255, 0.8);
-  border-radius: 4px;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
 
-.layer-indicator {
-  background: rgba(0, 0, 0, 0.7);
-  color: white;
-  padding: 5px 10px;
-  border-radius: 4px;
-  font-size: 14px;
-}
-
-.scrollable-list {
-  overflow-y: auto;
-  padding: 8px;
-}
-
-.material-item {
-  cursor: pointer;
-  border-left: 4px solid transparent;
-  transition: background 0.18s ease, border-color 0.18s ease;
-}
 .button-group {
   display: flex;
   gap: 16px;
   justify-content: center;
-}
-.material-item:hover {
-  background: rgba(255, 152, 0, 0.15);
-}
-
-.material-item-selected {
-  background: rgba(255, 193, 7, 0.22);
-  border-left-color: #f5b301;
-  font-weight: bold;
-}
-
-.avatar-bg {
-  background: rgba(30, 30, 30, 0.2);
-}
-
-.material-name {
-  font-size: 1rem;
-  font-weight: bold;
-}
-
-.material-info {
-  font-size: 0.85rem;
-  color: #888;
-}
-.export-checkbox {
-  --v-input-control-height: 24px !important;
-  transform: scale(0.8);
-  margin: 0 4px;
-  display: flex;
-  align-items: center;
 }
 
 .block-info-card {
   position: absolute;
   right: 20px;
   top: 20px;
-  min-width: 280px;
-  max-width: 350px;
+  width: min(310px, calc(100% - 32px));
   max-height: min(45vh, 420px);
   z-index: 140;
   pointer-events: none;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.95);
+  background: rgb(var(--v-theme-surface));
   border: 1px solid rgba(0, 220, 180, 0.55);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18), 0 0 18px rgba(0, 220, 180, 0.22);
 }

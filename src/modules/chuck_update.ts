@@ -1,7 +1,7 @@
 import {check, type DownloadEvent, Update} from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import {toast} from "./others.ts";
-import {ref, shallowRef} from "vue";
+import {ref, shallowRef, watch} from "vue";
 import i18n from "../i18n";
 
 export enum UpdateState {
@@ -21,18 +21,37 @@ export const updateRemainingSeconds = ref<number | null>(null);
 export const updateStatusText = ref('');
 export const updateInfo = shallowRef<Update | null>(null);
 export const updateState = ref(UpdateState.Pending);
-export const restartCountdownSeconds = ref(3);
+export const restartCountdownSeconds = ref(0);
+export const restarting = ref(false);
 
 const SPEED_SMOOTHING_ALPHA = 0.2
+export const releasePage = 'https://github.com/guapi-exe/McSTools/releases/latest'
 let restartCountdownTimer: number | null = null
 
 const t = (key: string, params?: Record<string, unknown>) => i18n.global.t(key, params)
 
 const clearRestartCountdown = () => {
+    restartCountdownSeconds.value = 0
     if (restartCountdownTimer !== null) {
         window.clearInterval(restartCountdownTimer)
         restartCountdownTimer = null
     }
+}
+
+watch(restartDialog, visible => {
+    if (!visible) clearRestartCountdown()
+}, {flush: 'sync'})
+
+export async function restartNow() {
+    if (restarting.value || updateState.value !== UpdateState.Ready || !restartDialog.value) return
+    clearRestartCountdown()
+    restarting.value = true
+    try {
+        await relaunch()
+        restartDialog.value = false
+    } catch (error) {
+        toast.error(t('messages.error', {error: String(error)}))
+    } finally { restarting.value = false }
 }
 
 const startRestartCountdown = (seconds: number) => {
@@ -41,8 +60,7 @@ const startRestartCountdown = (seconds: number) => {
 
     restartCountdownTimer = window.setInterval(() => {
         if (restartCountdownSeconds.value <= 1) {
-            clearRestartCountdown()
-            restartCountdownSeconds.value = 0
+            void restartNow()
             return
         }
 
@@ -57,7 +75,6 @@ const resetDownloadState = () => {
     updateDownloadSpeed.value = 0
     updateRemainingSeconds.value = null
     updateStatusText.value = t('updater.status.waiting')
-    restartCountdownSeconds.value = 3
     clearRestartCountdown()
 }
 
@@ -86,17 +103,16 @@ const updateRemainingTimeEstimate = () => {
 }
 
 export const checkUpdate = async (auto: boolean) => {
+    if (chuckLoading.value) return
+    if (updateState.value !== UpdateState.Pending) {
+        if (!auto && updateState.value === UpdateState.Ready) restartDialog.value = true
+        else if (!auto) updateDialog.value = true
+        return
+    }
     chuckLoading.value = true
     try {
-        const update = await check();
+        const update = await check({timeout: 12000});
         if (update) {
-            toast.info(t('updater.toast.foundVersion', {
-                version: update.version,
-                date: update.date ?? '-',
-                body: update.body ?? '-'
-            }), {
-                timeout: 3000
-            });
             updateInfo.value = update;
             updateState.value = UpdateState.Pending;
             resetDownloadState()
@@ -108,7 +124,7 @@ export const checkUpdate = async (auto: boolean) => {
             });
         }
     } catch (error) {
-        toast.error(t('updater.toast.checkFailed', { error }), {
+        if (!auto) toast.error(t('updater.toast.checkFailed', { error }), {
             timeout: 3000
         });
         console.error('检查更新失败:', error);
@@ -119,13 +135,14 @@ export const checkUpdate = async (auto: boolean) => {
 };
 
 export const confirmUpdate = async () => {
+    if (updateState.value !== UpdateState.Pending || chuckLoading.value) return
     const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
     const minimumInstallingAnimationMs = 900
     try {
         resetDownloadState()
         updateState.value = UpdateState.Downloading;
         updateStatusText.value = t('updater.status.preparing')
-        const update = updateInfo.value ?? await check();
+        const update = updateInfo.value ?? await check({timeout: 12000});
 
         if (!update) {
             toast.error(t('updater.toast.notAvailable'), {
@@ -194,12 +211,6 @@ export const confirmUpdate = async () => {
         updateDialog.value = false;
         restartDialog.value = true;
         startRestartCountdown(3)
-        toast.info(t('updater.toast.restartingSoon'), {
-            timeout: 3000
-        });
-        await delay(3000);
-        clearRestartCountdown()
-        await relaunch();
     } catch (error) {
         toast.error(t('updater.toast.downloadFailed', { error }), {
             timeout: 3000

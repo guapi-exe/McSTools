@@ -287,6 +287,21 @@ export default {
     noChartData: '暂无数据可供图表展示'
   },
   toolsThreeD: {
+    orbitMode: '环绕视角，点击切换到自由移动',
+    flyMode: '自由移动，点击切换到环绕视角',
+    preview: '结构预览',
+    fitView: '适配视图',
+    isometricView: '等距视图',
+    focusSelection: '聚焦选区',
+    grid: '参考网格',
+    searchMaterials: '搜索材料名称或 ID',
+    noMaterials: '无匹配材料',
+    slice_all: '全部',
+    slice_range: '逐层',
+    slice_single: '单层',
+    previousLayer: '上一层',
+    nextLayer: '下一层',
+    exportMenu: '导出',
     largeSizeSingleLayer: '蓝图尺寸过大已默认启用单层显示',
     error: '发生了一个错误: {error}',
     currentLayer: '当前层',
@@ -447,7 +462,7 @@ export default {
     update: {
       title: '更新设置',
       autoUpdate: '启用自动更新',
-      source: '更新源设置',
+      source: '更新来源',
       sourcePlaceholder: '选择或输入更新源',
       sourceNoData: '输入有效的HTTP地址'
     },
@@ -460,7 +475,7 @@ export default {
     },
     theme: {
       title: '跟随主题',
-      autoTheme: '启用系统跟随（页面主题将跟随Windows主题变化）'
+      autoTheme: '跟随系统主题'
     },
     resources: {
       title: '资源文件',

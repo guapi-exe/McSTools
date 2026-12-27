@@ -1,467 +1,174 @@
 <script setup lang="ts">
-import {computed, ref} from "vue";
-import {schematic_id, schematicData} from "../../modules/tools_data.ts";
-import {splitSchematicParts} from "../../modules/split_data.ts";
-import {toast} from "../../modules/others.ts";
-import { useI18n } from 'vue-i18n';
-const { t: $t } = useI18n();
-import JSZip from "jszip";
-import { saveAs } from "file-saver";
+import {computed, ref, shallowRef, watch} from 'vue'
+import {schematic_id, schematicData} from '../../modules/tools_data'
+import {splitSchematicParts, type SchematicPartFile} from '../../modules/split_data'
+import {partitionPlan} from '../../modules/blueprint_inspection'
+import {toast} from '../../modules/others'
+import {useI18n} from 'vue-i18n'
+import JSZip from 'jszip'
+import {saveAs} from 'file-saver'
 
-const spiltType = ref(1);
-const splitFiles = ref([]);
-const loading = ref(false);
-const airFrame = ref(false);
+const {t: $t} = useI18n()
+const method = ref(1)
 const splitNumber = ref(2)
-const splitTypes = ref([
-  {
-    value: 1,
-    label: $t('toolsSplit.verticalSplit')
-  },
-  {
-    value: 2,
-    label: $t('toolsSplit.horizontalSplit')
-  },
-  {
-    value: 3,
-    label: $t('toolsSplit.gridSplit')
-  }
-]);
-
-const isSplitNumberDisabled = (num: number) => {
-  if (!schematicData.value?.sizes) return true;
-
-  const [x, y, z] = schematicData.value.sizes.split(',').map(Number);
-
-  if (spiltType.value === 1) {
-    return x < num;
-  } else if (spiltType.value === 2) {
-    return y < num;
-  } else if (spiltType.value === 3) {
-    const sqrt = Math.sqrt(num);
-    if (!Number.isInteger(sqrt)) return true;
-    return x < sqrt || z < sqrt;
-  }
-  return true;
-};
-const parseDimensions = (sizeStr: string) => {
-  if (!sizeStr) return [];
-  const [length, width, height] = sizeStr.split(',').map(Number);
-  return [`X${length}`, `Y${width}`, `Z${height}`]
-};
-
-const dimensionLabel = computed(() => {
-  if (spiltType.value === 1) return $t('toolsSplit.lengthX');
-  if (spiltType.value === 2) return $t('toolsSplit.widthY');
-  if (spiltType.value === 3) return $t('toolsSplit.xz');
-  return '';
-});
-
-const parseSplitDimensions = (sizeStr: string) => {
-  if (!sizeStr) return [];
-  const [length, width, height] = sizeStr.split(',').map(Number);
-
-  if (spiltType.value === 1) {
-    return [`X${Math.floor(length / splitNumber.value)}`, `Y${width}`, `Z${height}`];
-  } else if (spiltType.value === 2) {
-    return [`X${length}`, `Y${Math.floor(width / splitNumber.value)}`, `Z${height}`];
-  } else if (spiltType.value === 3) {
-    const sqrt = Math.sqrt(splitNumber.value);
-    return [
-      `X${Math.floor(length / sqrt)}`,
-      `Y${width}`,
-      `Z${Math.floor(height / sqrt)}`
-    ];
-  }
-
-  return [`X${length}`, `Y${width}`, `Z${height}`];
-};
-
-
-const SplitDimensions = async () => {
-  if (!schematicData.value || schematic_id.value == undefined) return;
+const airFrame = ref(false)
+const loading = ref(false)
+const zipping = ref(false)
+const splitFiles = shallowRef<SchematicPartFile[]>([])
+const focusPart = ref(0)
+const canvas = ref<HTMLElement>()
+const fileList = ref<HTMLElement>()
+// Keep selection in sync without scrolling the surrounding editor or moving focus.
+function reveal(container: HTMLElement | undefined, selector: string) {
+  if (!container || container.scrollHeight <= container.clientHeight) return
+  const target = container.querySelector<HTMLElement>(selector)
+  if (!target) return
+  const top = target.offsetTop
+  const bottom = top + target.offsetHeight
+  if (top < container.scrollTop) container.scrollTop = top
+  else if (bottom > container.scrollTop + container.clientHeight) container.scrollTop = bottom - container.clientHeight
+}
+watch([focusPart, splitFiles], () => {
+  reveal(canvas.value, 'button[aria-pressed="true"]')
+  reveal(fileList.value, '.selected')
+}, {flush: 'post'})
+const choices = computed(() => method.value === 3 ? [4, 9, 16, 25] : [2, 4, 8, 16])
+const sizes = computed(() => schematicData.value?.sizes ?? '')
+const plan = (count: number) => partitionPlan(sizes.value, method.value, count)
+const parts = computed(() => plan(splitNumber.value))
+const showSize = (s: SchematicPartFile['size']) => [s.width, s.height, s.length].join(' × ')
+const grid = computed(() => ({
+  gridTemplateColumns: parts.value.filter(p => !p.row).map(p => `${p.width}fr`).join(' '),
+  gridTemplateRows: parts.value.filter(p => !p.column).map(p => `${method.value === 2 ? p.height : p.length}fr`).join(' '),
+}))
+watch([method, sizes], () => {
+  if (!choices.value.includes(splitNumber.value) || !plan(splitNumber.value).length) splitNumber.value = choices.value[0]
+})
+const revision = computed(() => [schematic_id.value, schematicData.value?.version, sizes.value, method.value, splitNumber.value, airFrame.value].join(':'))
+watch(revision, () => { focusPart.value = 0; splitFiles.value = [] })
+async function split() {
+  if (!schematicData.value || schematic_id.value == null || loading.value || !parts.value.length) return
+  const request = revision.value
   try {
-    loading.value = true;
-    splitFiles.value = await splitSchematicParts({
-      schematicId: schematic_id.value,
-      splitType: spiltType.value,
-      splitNumber: splitNumber.value,
-      airFrame: airFrame.value,
-      vType: schematicData.value.schematic_type
+    loading.value = true
+    const files = await splitSchematicParts({
+      schematicId: schematic_id.value, splitType: method.value, splitNumber: splitNumber.value,
+      airFrame: airFrame.value, vType: schematicData.value.schematic_type,
     })
-    console.log(splitFiles.value)
-  }catch (e) {
-  toast.error($t('toolsSplit.error', {error: String(e)}), {timeout: 3000});
-  }finally {
-    loading.value = false;
-  }
+    if (request === revision.value) splitFiles.value = files
+  } catch (error) {
+    toast.error($t('toolsSplit.error', {error: String(error)}))
+  } finally { loading.value = false }
 }
 
-const downloadFile = async (file: File) => {
-  const url = URL.createObjectURL(file);
-
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = file.name;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-
-  setTimeout(() => {
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, 100);
+async function downloadAll() {
+  if (!splitFiles.value.length || zipping.value) return
+  try {
+    zipping.value = true
+    const zip = new JSZip()
+    for (const {file} of splitFiles.value) zip.file(file.name, file)
+    saveAs(await zip.generateAsync({type: 'blob'}), `schematic_parts_${Date.now()}.zip`)
+  } catch (error) {
+    toast.error($t('toolsSplit.error', {error: String(error)}))
+  } finally { zipping.value = false }
 }
-
-const downloadAll = async () => {
-  if (!splitFiles.value.length) return;
-
-  const zip = new JSZip();
-
-  splitFiles.value.forEach(file => {
-    zip.file(file.file.name, file.file);
-  });
-
-  const content = await zip.generateAsync({ type: "blob" });
-  saveAs(content, `schematic_parts_${Date.now()}.zip`);
-};
-
 </script>
 
 <template>
-  <v-row>
-    <v-col cols="12" v-if="loading">
-      <v-alert
-          variant="tonal"
-          color="blue"
-          icon="mdi-information"
-          class="mt-4"
-      >
-  {{$t('toolsSplit.splitAlert')}}
-      </v-alert>
-    </v-col>
-  </v-row>
-
-  <v-row class="pa-4" no-gutters>
-    <v-col cols="4">
-      <v-card class="pa-3" elevation="2">
-        <v-select
-            v-model="spiltType"
-            :label="$t('toolsSplit.splitMethod')"
-            :items="splitTypes"
-            item-title="label"
-            item-value="value"
-        />
-        <v-col cols="12" class="d-flex align-center justify-center gap-2" style="padding: 0px !important;">
-          <v-icon color="blue" class="mt-1">
-            <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 36 36"><path fill="#0284c7" d="m33.53 18.76l-6.93-3.19V6.43a1 1 0 0 0-.6-.9l-7.5-3.45a1 1 0 0 0-.84 0l-7.5 3.45a1 1 0 0 0-.58.91v9.14l-6.9 3.18a1 1 0 0 0-.58.91v9.78a1 1 0 0 0 .58.91l7.5 3.45a1 1 0 0 0 .84 0l7.08-3.26l7.08 3.26a1 1 0 0 0 .84 0l7.5-3.45a1 1 0 0 0 .58-.91v-9.78a1 1 0 0 0-.57-.91m-2.81.91L25.61 22l-5.11-2.33l5.11-2.35ZM18.1 4.08l5.11 2.35l-5.11 2.35L13 6.43Zm-7.5 13.23l5.11 2.35L10.6 22l-5.11-2.33Zm6.5 11.49l-6.5 3l-6.5-3v-7.57L10.18 24a1 1 0 0 0 .82 0l6.08-2.8Zm-5.5-13.23V8l6.08 2.8a1 1 0 0 0 .84 0L24.6 8v7.58l-6.5 3Zm20.51 13.24l-6.5 3l-6.51-3v-7.59L25.19 24a1 1 0 0 0 .81 0l6.08-2.8Z" class="clr-i-outline clr-i-outline-path-1"/><path fill="none" d="M0 0h36v36H0z"/></svg>
-          </v-icon>
-          <span>{{$t('toolsSplit.splitCount')}}</span>
-          <v-btn-toggle
-              v-model="splitNumber"
-              color="info"
-              class="d-flex align-center"
-              v-if="spiltType == 3"
-              mandatory
-          >
-            <v-btn
-                :value="4"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(4)"
-            >
-              <span class="font-weight-bold">4</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(4)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 4})}}
-              </v-tooltip>
-            </v-btn>
-
-            <v-btn
-                :value="9"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(9)"
-            >
-              <span class="font-weight-bold">9</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(9)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 9})}}
-              </v-tooltip>
-            </v-btn>
-
-            <v-btn
-                :value="16"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(16)"
-            >
-              <span class="font-weight-bold">16</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(16)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 16})}}
-              </v-tooltip>
-            </v-btn>
-
-            <v-btn
-                :value="25"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(25)"
-            >
-              <span class="font-weight-bold">25</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(25)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 25})}}
-              </v-tooltip>
-            </v-btn>
-          </v-btn-toggle>
-
-          <v-btn-toggle
-              v-model="splitNumber"
-              color="info"
-              class="d-flex align-center"
-              v-else
-              mandatory
-          >
-            <v-btn
-                :value="2"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(2)"
-            >
-              <span class="font-weight-bold">2</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(2)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 2})}}
-              </v-tooltip>
-            </v-btn>
-
-            <v-btn
-                :value="4"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(4)"
-            >
-              <span class="font-weight-bold">4</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(4)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 4})}}
-              </v-tooltip>
-            </v-btn>
-
-            <v-btn
-                :value="8"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(8)"
-            >
-              <span class="font-weight-bold">8</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(8)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 8})}}
-              </v-tooltip>
-            </v-btn>
-
-            <v-btn
-                :value="16"
-                size="large"
-                class="px-6"
-                :disabled="isSplitNumberDisabled(16)"
-            >
-              <span class="font-weight-bold">16</span>
-              <v-tooltip
-                  v-if="isSplitNumberDisabled(16)"
-                  activator="parent"
-                  location="bottom"
-              >
-                {{$t('toolsSplit.originalSize')}}{{ dimensionLabel }}{{$t('toolsSplit.cannotSplit', {count: 16})}}
-              </v-tooltip>
-            </v-btn>
-          </v-btn-toggle>
-        </v-col>
-        <div class="flex-grow-1 overflow-y-auto">
-          <v-switch
-              class="ml-4"
-              v-model="airFrame"
-              :label="$t('toolsSplit.airFrame')"
-              color="info"
-              density="compact"
-              :hint="$t('toolsSplit.airFrameHint')"
-              persistent-hint
-          >
-            <template v-slot:append>
-              <v-tooltip location="bottom">
-                <template v-slot:activator="{ props }">
-                  <v-icon
-                      v-bind="props"
-                      icon="mdi-information-outline"
-                      size="small"
-                      class="ml-2"
-                  ></v-icon>
-                </template>
-                <span>{{$t('toolsSplit.airFrameTooltip')}}</span>
-              </v-tooltip>
-            </template>
-          </v-switch>
+  <div class="split-layout ui-reading">
+    <section class="split-settings">
+      <h2 class="ui-heading">{{ $t('toolsSplit.splitMethod') }}</h2>
+      <div class="split-methods">
+        <button v-for="(name, i) in ['verticalSplit', 'horizontalSplit', 'gridSplit']" :key="name" type="button"
+                :aria-pressed="method === i+1" :disabled="loading" @click="method = i + 1">
+          <span class="sample" :class="`sample-${i}`" aria-hidden="true"><i v-for="n in (i === 2 ? 4 : 3)" :key="n"/></span>
+          <span>{{ $t(`toolsSplit.${name}`) }}</span><span class="axis">{{ ['X','Y','X × Z'][i] }}</span>
+        </button>
+      </div>
+      <h2 class="ui-heading">{{ $t('toolsSplit.splitCount') }}</h2>
+      <v-btn-toggle v-model="splitNumber" mandatory :disabled="loading" :aria-label="$t('toolsSplit.splitCount')">
+        <v-btn v-for="n in choices" :key="n" :value="n" :disabled="!plan(n).length">{{ n }}</v-btn>
+      </v-btn-toggle>
+      <div class="workspace-actions">
+        <v-switch v-model="airFrame" density="compact" hide-details :label="$t('toolsSplit.airFrame')" :disabled="loading" />
+        <v-tooltip :text="$t('toolsSplit.airFrameTooltip')" max-width="300">
+          <template #activator="{props}"><v-icon v-bind="props" tabindex="0" icon="mdi-information-outline" size="19" :aria-label="$t('toolsSplit.airFrameTooltip')" /></template>
+        </v-tooltip>
+      </div>
+      <v-btn block color="primary" variant="flat" prepend-icon="mdi-content-cut" :loading="loading" :disabled="!parts.length || zipping" @click="split">{{ $t('toolsSplit.executeSplit') }}</v-btn>
+    </section>
+    <section class="split-preview">
+      <div class="section-heading">
+        <h2>{{ $t('desktop.splitPreview') }}</h2>
+        <span class="ui-muted">{{ $t('toolsSplit.originalSize') }} · {{ sizes.split(',').join(' × ') }}</span>
+      </div>
+      <div ref="canvas" class="split-canvas ui-board">
+        <div v-if="parts.length" class="plan" :style="grid">
+          <button v-for="part in parts" :key="part.index" type="button" :aria-pressed="focusPart === part.index"
+                  :style="{gridColumn:part.column + 1, gridRow:part.row + 1}" :title="showSize(part)"
+                  @click="focusPart = part.index">{{ part.index + 1 }}</button>
         </div>
-        <v-btn
-            block
-            color="green"
-            prepend-icon="mdi-axe"
-            @click="SplitDimensions"
-            :loading="loading"
-  >{{$t('toolsSplit.executeSplit')}}</v-btn>
-      </v-card>
-    </v-col>
-
-    <v-col cols="8">
-      <v-card class="h-100" elevation="2">
-        <v-container>
-          <v-row>
-            <v-col cols="6">
-              <div class="text-body-2 text-grey-darken-1 mb-1">{{$t('toolsSplit.originalSize')}}</div>
-              <v-chip
-                  color="deep-purple"
-                  variant="outlined"
-                  size="large"
-                  class="dimension-chip pa-3"
-              >
-                <div class="d-flex align-center">
-                  <v-icon icon="mdi-axis-arrow" class="mr-1"></v-icon>
-                  <div class="dimension-values">
-                    <span v-for="(dim, index) in parseDimensions(schematicData?.sizes ?? '')" :key="index">
-                      {{ dim }}
-                      <v-icon v-if="index < 2" icon="mdi-close" size="x-small" class="mx-1"></v-icon>
-                    </span>
-                  </div>
-                </div>
-              </v-chip>
-            </v-col>
-
-            <v-col cols="6">
-              <div class="text-body-2 text-grey-darken-1 mb-1">{{$t('toolsSplit.splitSize')}}</div>
-              <v-chip
-                  color="green"
-                  variant="outlined"
-                  size="large"
-                  class="dimension-chip pa-3"
-              >
-                <div class="d-flex align-center">
-                  <v-icon icon="mdi-ruler" class="mr-1"></v-icon>
-                  <div class="dimension-values">
-                    <span v-for="(dim, index) in parseSplitDimensions(schematicData?.sizes ?? '')" :key="index">
-                      {{ dim }}
-                      <v-icon v-if="index < 2" icon="mdi-close" size="x-small" class="mx-1"></v-icon>
-                    </span>
-                  </div>
-                </div>
-              </v-chip>
-            </v-col>
-
-            <v-col cols="12" class="mt-4">
-              <v-card v-if="splitFiles.length > 0" class="elevation-1">
-                <v-toolbar color="blue-lighten-5" density="compact">
-                  <v-toolbar-title>{{$t('toolsSplit.splitResult')}}</v-toolbar-title>
-                  <v-spacer></v-spacer>
-                  <v-btn
-                      color="green"
-                      variant="tonal"
-                      size="small"
-                      class="ml-2"
-                      @click="downloadAll"
-                  >
-                    <v-icon left>mdi-archive</v-icon>
-                    {{$t('toolsSplit.downloadAll')}}
-                  </v-btn>
-                  <v-chip color="green" variant="tonal" size="small">
-                    {{ splitFiles.length }} {{$t('toolsSplit.file')}}
-                  </v-chip>
-                </v-toolbar>
-
-                <v-list density="comfortable">
-                  <v-list-item v-for="(file, index) in splitFiles" :key="index" class="border-b">
-                    <template v-slot:prepend>
-                      <v-icon class="mr-3" color="blue-darken-2">mdi-file</v-icon>
-                    </template>
-
-                    <v-list-item-title>
-                      <span class="font-weight-medium">{{ file.name }}</span>
-                    </v-list-item-title>
-
-                    <v-list-item-subtitle>
-                      <div class="d-flex align-center">
-                        <v-icon size="small" class="mr-1">mdi-ruler</v-icon>
-                        <span>{{ file.size }}</span>
-                      </div>
-                    </v-list-item-subtitle>
-
-                    <v-list-item-subtitle class="d-flex align-center">
-                      <v-icon size="small" class="mr-1">mdi-identifier</v-icon>
-                      <span>{{ file.index }}</span>
-                    </v-list-item-subtitle>
-
-                    <template v-slot:append>
-                      <v-btn color="info" variant="tonal" size="small" @click="downloadFile(file.file)">
-                        <v-icon left>mdi-download</v-icon>
-                        {{$t('toolsSplit.download')}}
-                      </v-btn>
-                    </template>
-                  </v-list-item>
-                </v-list>
-              </v-card>
-
-              <v-card v-else class="elevation-0 text-center py-10 bg-grey-lighten-4">
-                <v-icon size="x-large" color="grey" class="mb-3">mdi-file-arrow-left-right-outline</v-icon>
-                <div class="text-h6 text-grey-darken-1">{{$t('toolsSplit.splitResultHint')}}</div>
-                <div class="text-body-1 text-grey mt-2">{{$t('toolsSplit.splitButtonHint')}}</div>
-              </v-card>
-            </v-col>
-          </v-row>
-        </v-container>
-      </v-card>
-    </v-col>
-  </v-row>
-
-
+        <p v-else class="ui-muted">{{ $t('desktop.splitInvalid') }}</p>
+      </div>
+      <div v-if="parts[focusPart]" class="section-heading">
+        <span>{{ $t('toolsSplit.splitSize') }} · #{{ focusPart + 1 }}</span>
+        <strong>{{ showSize(parts[focusPart]) }}</strong>
+      </div>
+      <v-alert v-if="loading" variant="tonal" color="info" density="compact">{{ $t('toolsSplit.splitAlert') }}</v-alert>
+      <div v-if="splitFiles.length" class="results">
+        <div class="section-heading">
+          <h2>{{ $t('toolsSplit.splitResult') }} · {{ splitFiles.length }}</h2>
+          <v-btn variant="tonal" color="primary" prepend-icon="mdi-archive-arrow-down-outline" :loading="zipping" @click="downloadAll">{{ $t('toolsSplit.downloadAll') }}</v-btn>
+        </div>
+        <div ref="fileList" class="result-files" role="region" tabindex="0" :aria-label="$t('toolsSplit.splitResult')">
+        <div v-for="part in splitFiles" :key="part.index" class="result-file" :class="{selected: focusPart === part.index}">
+          <button class="ui-truncate" type="button" @click="focusPart = part.index">{{ part.index + 1 }} · {{ part.file.name }}</button>
+          <span>{{ showSize(part.size) }}</span>
+          <v-btn icon="mdi-download-outline" variant="text" size="small" :aria-label="`${$t('toolsSplit.download')} ${part.file.name}`" @click="saveAs(part.file, part.file.name)" />
+        </div>
+        </div>
+      </div>
+    </section>
+  </div>
 </template>
 
 <style scoped>
-.dimension-chip {
-  width: 100%;
-  justify-content: start;
+.split-layout { display: grid; grid-template-columns: clamp(270px, 26vw, 340px) minmax(0, 1fr); gap: var(--ui-inset); align-items: start; max-width: 1200px; }
+.split-settings, .split-preview { display: grid; gap: 15px; min-width: 0; }
+.split-settings { border-right: 1px solid var(--ui-line); padding-right: var(--ui-gap); }
+.split-settings .v-btn-toggle .v-btn { flex: 1; min-width: 0; }
+.split-methods { display: grid; gap: 8px; margin-bottom: 8px; }
+.split-methods button, .result-file { display: flex; align-items: center; padding: 10px 14px; gap: 12px; border-radius: 9px; text-align: start; }
+.split-methods button { border: 1px solid var(--ui-line); font-size: .9rem; }
+.split-methods button:hover { background: var(--ui-soft); }
+.split-methods [aria-pressed="true"] { background: var(--ui-tint); border-color: var(--ui-accent); color: var(--ui-accent); font-weight: 600; }
+.sample { width: 25px; height: 22px; display: grid; gap: 2px; opacity: .82; }
+.sample i { display: block; background: currentColor; border-radius: 1px; }
+.sample-0 { grid-template-columns: repeat(3, 1fr); }
+.sample-2 { grid-template-columns: 1fr 1fr; }
+.axis, .result-file span { margin-left: auto; color: var(--ui-muted); font-size: .86rem; white-space: nowrap; }
+.split-canvas { min-height: clamp(224px, 37vh, 418px); border-radius: 12px; border: 1px solid var(--ui-line); display: grid; align-items: safe center; justify-items: center; padding: 25px 8%; }
+.split-canvas, .result-files { position: relative; overflow: auto; overscroll-behavior: contain; }
+.plan { width: 100%; min-height: clamp(168px, 29vh, 326px); display: grid; gap: 3px; }
+.plan button { min-width: 0; min-height: 19px; font-size: .84rem; border: 1px solid color-mix(in srgb,var(--ui-accent) 36%,transparent); border-radius: 4px; color: var(--ui-accent); background: var(--ui-tint); transition: background-color var(--motion-fast); }
+.plan button:hover { border-color: var(--ui-accent); }
+.plan button[aria-pressed="true"] { background: rgb(var(--v-theme-primary)); color: rgb(var(--v-theme-on-primary)); }
+.results { border-top: 1px solid var(--ui-line); padding-top: 16px; }
+.results .section-heading { margin-bottom: 10px; }
+.result-file { padding: 4px 10px; font-size: .875rem; }
+.result-file button:first-child { text-align: left; padding: 8px 0; }
+.result-file.selected { background: var(--ui-tint); color: var(--ui-accent); }
+@media (min-width: 821px) {
+  .split-layout { height: 100%; }
+  .split-settings, .split-preview { max-height: 100%; overflow: auto; }
+  .split-layout { grid-template-rows: minmax(0, 1fr); }
+  .split-canvas { max-height: calc(100dvh - 248px); }
+  .split-preview:has(.results) { height: 100%; grid-template-rows: auto auto auto minmax(138px, 1fr); }
+  .split-preview:has(.results) .split-canvas { height: clamp(160px, 27dvh, 310px); min-height: 0; padding: 12px 6%; }
+  .split-preview:has(.results) .plan { min-height: clamp(120px, 22vh, 254px); }
+  .results { min-height: 0; display: flex; flex-direction: column; }
+  .result-files { min-height: 0; }
 }
-
-.v-list-item {
-  transition: all 0.3s ease;
-}
-
-.v-list-item:hover {
-  background-color: #f5f7ff;
-}
-
-.border-b {
-  border-bottom: 1px solid #eee;
-}
+@media (max-width: 820px) { .split-layout { grid-template-columns: 1fr; } .split-settings { border: 0; padding: 0; } }
+@media (max-height: 670px) { .split-layout { padding-block: 18px; } .split-settings { gap: 11px; } }
 </style>

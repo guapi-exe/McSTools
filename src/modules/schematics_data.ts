@@ -1,5 +1,6 @@
 import {invoke} from '@tauri-apps/api/core';
 import {toast} from "./others.ts";
+import {localFormat} from './blueprint_formats';
 
 export interface SchematicsData {
     id: number,
@@ -53,6 +54,10 @@ export let schematicTypeList = {
     4: "建筑小帮手",
     5: "MC BE",
     6: "创世神旧版",
+    7: "Axiom",
+}
+export function schematicTypeName(type: number, locale: string) {
+    return locale === 'zh' ? schematicTypeList[type as keyof typeof schematicTypeList] : localFormat(type)?.title;
 }
 export let schematicTypeListWeb = {
     0: "香草结构",
@@ -113,12 +118,10 @@ export const fetchSchematic = async (
     id: number
 ): Promise<SchematicsData> => {
     try {
-        return await invoke<SchematicsData>(
-            'get_schematic',
-            {
-                id: id || 1,
-            }
-        )
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error('无效的蓝图 ID')
+        const row = await invoke<SchematicsData>('get_schematic', {id})
+        if (row?.id !== id) throw new Error(`蓝图 ID 不一致：请求 #${id}，收到 #${row?.id ?? '—'}`)
+        return row
     } catch (error) {
         toast.error(`发生了一个错误:${error}`, {
             timeout: 3000
@@ -146,6 +149,9 @@ export const fetchSchematicCount = async (
         throw new Error(`获取原理图失败: ${error}`);
     }
 }
+
+export const fetchSchematicCategoryCounts = (categories: string[]) =>
+    invoke<Record<string, number>>('get_schematic_category_counts', {categories});
 
 export const fetchDistinctGameVersions = async (): Promise<string[]> => {
     try {

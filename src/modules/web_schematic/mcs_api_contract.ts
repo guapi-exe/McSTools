@@ -7,6 +7,7 @@ export const sourceFormats = [
     {value: 'world_edit', title: '创世神（Sponge）', extension: 'schem'},
     {value: 'bedrock_edition', title: '基岩版结构', extension: 'mcstructure'},
     {value: 'mcedit', title: '传统创世神 / MCEdit', extension: 'schematic'},
+    {value: 'axiom', title: 'Axiom', extension: 'bp'},
 ] as const;
 export type SourceFormat = typeof sourceFormats[number]['value'];
 export type McsCollection = 'public' | 'mine' | 'favourites';

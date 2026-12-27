@@ -187,22 +187,24 @@ defineExpose({getPreview: () => preview.value, pick, adjustRegion, selectMateria
 </script>
 
 <template>
-  <v-card class="blueprint-editor" variant="tonal">
-    <div class="editor-heading">
+  <section class="blueprint-editor" :aria-label="$t('desktop.editorTitle')">
+    <div v-if="!info" class="editor-heading">
       <strong><v-icon size="20">mdi-vector-square-edit</v-icon>{{ $t('desktop.editorTitle') }}</strong>
-      <v-chip v-if="info?.modified" size="x-small" color="warning">{{ $t('desktop.editedCopy') }}</v-chip>
     </div>
-    <p class="editor-note">{{ $t('desktop.editorNote') }}</p>
-    <v-btn v-if="!info" color="primary" block :loading="busy" :disabled="inactive" @click="start">{{ $t('desktop.startEditing') }}</v-btn>
+    <div v-if="!info" class="start-copy">
+      <p class="editor-note">{{ $t('desktop.editorNote') }}</p>
+      <v-btn color="primary" variant="flat" block :loading="busy" :disabled="inactive" @click="start">{{ $t('desktop.startEditing') }}</v-btn>
+    </div>
     <template v-else>
-      <div class="editor-actions">
+      <div class="editor-actions" :title="$t('desktop.undoLimit')">
         <v-btn size="small" variant="text" prepend-icon="mdi-undo" :disabled="busy || !info.undo_steps" @click="runAction({action: 'undo'})">{{ $t('desktop.undo', {count: info.undo_steps}) }}</v-btn>
         <v-btn size="small" variant="text" :disabled="busy || !info.modified" @click="runAction({action: 'reset'})">{{ $t('desktop.resetCopy') }}</v-btn>
+        <v-chip v-if="info.modified" size="x-small" color="warning" class="ms-auto">{{ $t('desktop.editedCopy') }}</v-chip>
       </div>
-      <small class="editor-note">{{ $t('desktop.undoLimit') }}</small>
       <v-tabs v-model="tab" density="compact" grow :disabled="busy">
         <v-tab value="replace">{{ $t('desktop.replaceBlocks') }}</v-tab><v-tab value="crop">{{ $t('desktop.cropRegion') }}</v-tab>
       </v-tabs>
+      <div :key="tab" class="field-scroll">
       <fieldset :disabled="busy || inactive" class="editor-fields">
         <template v-if="tab === 'replace'">
           <v-autocomplete v-model="originalId" :items="sourceOptions" :label="$t('desktop.originalBlock')" item-title="title" item-value="value" density="compact" hide-details/>
@@ -232,11 +234,17 @@ defineExpose({getPreview: () => preview.value, pick, adjustRegion, selectMateria
           <small v-if="dragMode" class="editor-note">{{ $t('desktop.dragNote') }}</small>
         </template>
         <v-select v-if="tab === 'crop'" v-model="cropPart" :items="[{title: $t('desktop.keepInside'), value: 'inside'}, {title: $t('desktop.keepOutside'), value: 'outside'}]" :label="$t('desktop.cropMode')" density="compact" hide-details/>
-        <v-alert v-if="picking" density="compact" type="info" variant="tonal">{{ picking === 'block' ? $t('desktop.clickBlock') : picking === 'first' ? $t('desktop.clickFirst') : $t('desktop.clickSecond') }}<v-btn size="x-small" variant="text" @click="picking = null">{{ $t('desktop.cancel') }}</v-btn></v-alert>
       </fieldset>
+      </div>
+      <div class="pick-prompt" v-if="picking" role="status">
+        {{ picking === 'block' ? $t('desktop.clickBlock') : picking === 'first' ? $t('desktop.clickFirst') : $t('desktop.clickSecond') }}
+        <v-btn size="small" variant="text" @click="picking = null">{{ $t('desktop.cancel') }}</v-btn>
+      </div>
+      <div class="editor-footer">
       <v-btn v-if="tab === 'replace'" block color="primary" :disabled="!canReplace || inactive" :loading="busy" @click="replace">{{ $t('desktop.applyReplacement') }}</v-btn>
       <v-btn v-else block color="primary" :disabled="!regionValid || inactive" :loading="busy" @click="crop">{{ $t('desktop.applyCrop') }}</v-btn>
-      <v-btn block variant="tonal" prepend-icon="mdi-export" class="mt-3" :disabled="busy || inactive" @click="exportOpen = true">{{ $t('desktop.exportCopy') }}</v-btn>
+      <v-btn block variant="outlined" prepend-icon="mdi-export" :disabled="busy || inactive" @click="exportOpen = true">{{ $t('desktop.exportCopy') }}</v-btn>
+      </div>
     </template>
     <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mt-3" role="alert">{{ error }}</v-alert>
     <v-dialog v-model="exportOpen" max-width="720" scrollable :persistent="exportBusy">
@@ -251,19 +259,37 @@ defineExpose({getPreview: () => preview.value, pick, adjustRegion, selectMateria
         </v-card-text>
       </v-card>
     </v-dialog>
-  </v-card>
+  </section>
 </template>
 
 <style scoped>
-.blueprint-editor { padding: 14px; margin: 12px; color: rgb(var(--v-theme-on-surface)); }
-.blueprint-editor :deep(.v-tab) { min-width: 0; flex: 1 1 0; padding-inline: 6px; font-size: 12px; letter-spacing: 0; }
+.blueprint-editor { display: flex; flex-direction: column; height: 100%; color: var(--ui-ink); }
+.blueprint-editor > * { flex-shrink: 0; }
+.blueprint-editor > .editor-actions { padding: 6px 10px; }
+.blueprint-editor > .v-tabs { flex: none; color: var(--ui-accent); border-block: 1px solid var(--ui-line); }
+.blueprint-editor :deep(.v-tab) { min-width: 0; flex: 1 1 0; padding-inline: 6px; font-size: .875rem; letter-spacing: 0; }
 .blueprint-editor :deep(.v-tabs .v-slide-group__content) { width: 100%; }
 .blueprint-editor :deep(.v-btn__content) { white-space: normal; line-height: 1.3; text-align: center; }
 .blueprint-editor :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) { height: auto; min-height: 32px; padding-block: 6px; }
 .editor-heading, .editor-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.editor-heading { justify-content: space-between; }
-.editor-note { font-size: 12px; opacity: .72; line-height: 1.6; margin: 8px 0; display: block; }
-.editor-fields { border: 0; min-width: 0; padding: 12px 0; display: grid; gap: 10px; }
-.editor-coordinates { display: grid; grid-template-columns: 20px 1fr 1fr; gap: 6px; align-items: center; font-size: 12px; }
+.editor-heading { justify-content: space-between; padding: 14px 16px 6px; }
+.editor-heading strong { display: flex; align-items: center; gap: 8px; font-size: 1rem; }
+.editor-heading .v-icon { color: var(--ui-accent); }
+.editor-note { font-size: .855rem; color: var(--ui-muted); line-height: 1.6; display: block; }
+.start-copy { padding: 10px 16px; display: grid; gap: 18px; }
+.field-scroll { flex: 1; min-height: 102px; overflow-y: auto; overscroll-behavior: contain; }
+.editor-fields { border: 0; min-width: 0; padding: 20px 16px; display: grid; gap: 16px; }
+.editor-fields > * { min-width: 0; }
+.editor-footer { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 12px; border-top: 1px solid var(--ui-line); }
+.editor-footer .v-btn { padding-inline: 5px; }
+.pick-prompt { padding: 5px 14px; background: var(--ui-tint); color: var(--ui-accent); display: flex; align-items: center; justify-content: space-between; font-size: .88rem; }
+.editor-coordinates { display: grid; grid-template-columns: 20px 1fr 1fr; gap: 6px; align-items: center; font-size: .88rem; }
 .editor-coordinates input { min-width: 0; width: 100%; padding: 7px; border: 1px solid rgba(var(--v-theme-on-surface), .25); border-radius: 6px; color: inherit; }
+@media (max-height: 690px) {
+  .editor-fields { padding: 14px 12px; gap: 10px; }
+  .editor-coordinates { gap: 4px 7px; }
+  .editor-coordinates input { padding: 5px; }
+  .editor-footer { padding: 8px 10px; }
+  .blueprint-editor > .editor-actions { padding-block: 3px; }
+}
 </style>

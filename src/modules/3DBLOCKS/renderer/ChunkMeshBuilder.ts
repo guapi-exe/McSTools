@@ -1,16 +1,22 @@
 import {
+  BlockState,
   Direction,
   Identifier,
   SpecialRenderers,
   type BlockFlags,
   type Cull,
-  type Mesh,
+  Mesh,
+  type Quad,
 } from 'deepslate';
 import type { BlockWorld, PlacedBlock } from '../core/BlockWorld';
 import { chunkKey } from '../core/chunk';
 import { getDefaultBlockProperties } from '../resources/ResourceAdapter';
 import type { GLContext, ThreeDBlocksResources, Vec3 } from '../types';
 import { createMeshDraft, type ChunkMeshData, type MeshDraft } from './GpuMesh';
+
+import {createFluidOverlayMesh, fluidKindForBlockState, fluidLevelForBlockState, hasIntrinsicWater, sampleFluidHeights, type FluidKind} from './FluidSurface';
+
+import {classifyTextureAlpha, quadCoversUnitFace, type TextureAlphaMode} from './MeshSurface';
 
 export interface ChunkBuildResult {
   chunkPos: Vec3;
@@ -33,6 +39,10 @@ const DIRECTIONS = [
   Direction.WEST,
   Direction.EAST,
 ] as const;
+
+const opposite: Record<Direction, Direction> = {
+  up: Direction.DOWN, down: Direction.UP, north: Direction.SOUTH, south: Direction.NORTH, east: Direction.WEST, west: Direction.EAST,
+};
 
 const directionOffset: Record<string, Vec3> = {
   [Direction.UP]: [0, 1, 0],
@@ -75,11 +85,26 @@ const yieldToBrowser = () => new Promise<void>((resolve) => {
   }
 });
 
+const MESH_SLICE_MS = 6;
+interface BuildSlice { processed: number; deadline: number }
+
+async function nextBuildSlice(slice: BuildSlice, signal?: AbortSignal) {
+  await yieldToBrowser();
+  throwIfAborted(signal);
+  slice.processed = 0;
+  slice.deadline = performance.now() + MESH_SLICE_MS;
+}
+
 export class ChunkMeshBuilder {
   private blockDefinitionCache = new Map<string, ReturnType<ThreeDBlocksResources['getBlockDefinition']>>();
   private blockFlagsCache = new Map<string, BlockFlags | null>();
   private blockMeshCache = new Map<string, Mesh>();
   private specialMeshCache = new Map<string, Mesh>();
+
+  private readonly faceCache = new Map<string, {opaque: number; visible: number}>();
+  private readonly quadAlpha = new WeakMap<Quad, TextureAlphaMode>();
+  private readonly textureAlpha = new Map<string, TextureAlphaMode>();
+  private readonly fluidMeshCache = new Map<string, Mesh>();
 
   constructor(
     private readonly gl: GLContext,
@@ -91,8 +116,7 @@ export class ChunkMeshBuilder {
 
   setWorld(world: BlockWorld) {
     this.world = world;
-    this.blockMeshCache.clear();
-    this.specialMeshCache.clear();
+    // Mesh templates and face coverage depend on palette states and the atlas, not on the active layer.
   }
 
   buildChunks(chunkPositions?: Vec3[]) {
@@ -119,13 +143,17 @@ export class ChunkMeshBuilder {
     onChunk?: ChunkBuildProgress,
   ) {
     const targets = chunkPositions ?? this.world.getChunkPositions(this.chunkSize);
-    const sliceState = { processed: 0 };
+    const sliceState = { processed: 0, deadline: performance.now() + MESH_SLICE_MS };
 
     for (let index = 0; index < targets.length; index += 1) {
       const chunkPos = targets[index];
       throwIfAborted(signal);
       const result = await this.buildChunkAsync(chunkPos, blocksPerSlice, sliceState, signal);
+      throwIfAborted(signal);
       await onChunk?.(result, index + 1, targets.length);
+      if (index + 1 < targets.length && performance.now() >= sliceState.deadline) {
+        await nextBuildSlice(sliceState, signal);
+      }
     }
   }
 
@@ -134,7 +162,7 @@ export class ChunkMeshBuilder {
     const transparent = createMeshDraft();
     let triangleCount = 0;
 
-    for (const block of this.world.getBlocksInChunk(chunkPos, this.chunkSize)) {
+    for (const block of this.world.iterateBlocksInChunk(chunkPos, this.chunkSize)) {
       triangleCount += this.appendBlock(block, solid, transparent);
     }
 
@@ -149,22 +177,21 @@ export class ChunkMeshBuilder {
   private async buildChunkAsync(
     chunkPos: Vec3,
     blocksPerSlice: number,
-    sliceState: { processed: number },
+    sliceState: BuildSlice,
     signal?: AbortSignal,
   ): Promise<ChunkBuildResult> {
     const solid = createMeshDraft();
     const transparent = createMeshDraft();
     let triangleCount = 0;
 
-    for (const block of this.world.getBlocksInChunk(chunkPos, this.chunkSize)) {
+    for (const block of this.world.iterateBlocksInChunk(chunkPos, this.chunkSize)) {
       throwIfAborted(signal);
       triangleCount += this.appendBlock(block, solid, transparent);
       sliceState.processed += 1;
 
-      if (sliceState.processed >= blocksPerSlice) {
-        sliceState.processed = 0;
-        await yieldToBrowser();
-        throwIfAborted(signal);
+      if (sliceState.processed >= blocksPerSlice ||
+          (sliceState.processed % 16 === 0 && performance.now() >= sliceState.deadline)) {
+        await nextBuildSlice(sliceState, signal);
       }
     }
 
@@ -182,33 +209,35 @@ export class ChunkMeshBuilder {
     const flags = this.getBlockFlags(blockName);
     const cull = this.getCull(block);
 
-    if (flags?.opaque && !flags.semi_transparent && DIRECTIONS.every((dir) => cull[dir])) {
+    if (flags?.opaque && !flags.semi_transparent && DIRECTIONS.every((dir) => cull[dir])
+      && this.faceCoverage(block).opaque === 63) {
       return 0;
     }
 
-    const target = flags?.semi_transparent || !flags?.opaque ? transparent : solid;
-    const before = target.indices.length;
+    const before = solid.indices.length + transparent.indices.length;
     const blockDefinition = this.getBlockDefinition(blockName);
 
     if (blockDefinition) {
       const mesh = this.getDefinitionMesh(block, cull, blockDefinition);
-      this.appendMesh(mesh, block.pos, target);
+      this.appendMesh(mesh, block.pos, solid, transparent, flags);
     }
 
     const specialMesh = this.getSpecialMesh(block, cull);
-    this.appendMesh(specialMesh, block.pos, target);
+    this.appendMesh(specialMesh, block.pos, solid, transparent, flags);
 
-    return (target.indices.length - before) / 3;
+    const fluid = fluidKindForBlockState(state);
+    if (fluid) this.appendMesh(this.getFluidMesh(block, fluid), block.pos, transparent, transparent, null);
+    return (solid.indices.length + transparent.indices.length - before) / 3;
   }
 
   private getDefinitionMesh(block: PlacedBlock, cull: Cull, blockDefinition: NonNullable<ReturnType<ThreeDBlocksResources['getBlockDefinition']>>) {
     const blockName = block.state.getName();
-    const defaultProps = getDefaultBlockProperties(this.resources, blockName);
-    const props = { ...defaultProps, ...block.state.getProperties() };
     const key = `block|${block.key}|${getCullMask(cull)}`;
     let mesh = this.blockMeshCache.get(key);
     if (mesh) return mesh;
 
+    const defaultProps = getDefaultBlockProperties(this.resources, blockName);
+    const props = { ...defaultProps, ...block.state.getProperties() };
     mesh = blockDefinition.getMesh(blockName, props, this.resources, this.resources, cull);
     mesh.computeNormals();
     this.blockMeshCache.set(key, mesh);
@@ -220,15 +249,85 @@ export class ChunkMeshBuilder {
     let mesh = this.specialMeshCache.get(key);
     if (mesh) return mesh;
 
-    mesh = SpecialRenderers.getBlockMesh(block.state, block.nbt as never, this.resources, cull);
+    const state = block.state;
+    const properties = state.getProperties();
+    const dryState = properties.waterlogged === 'true'
+      ? new BlockState(state.getName(), {...properties, waterlogged: 'false'}) : state;
+    mesh = state.isFluid() || hasIntrinsicWater(state) ? new Mesh()
+      : SpecialRenderers.getBlockMesh(dryState, block.nbt as never, this.resources, cull);
     mesh.computeNormals();
     this.specialMeshCache.set(key, mesh);
     return mesh;
   }
 
-  private appendMesh(mesh: Mesh, pos: Vec3, target: MeshDraft) {
+  private getFluidMesh(block: PlacedBlock, kind: FluidKind) {
+    const heights = sampleFluidHeights(this.world, block, kind, other => this.faceCoverage(other).opaque === 63);
+    const cull: Cull = {};
+    for (const dir of DIRECTIONS) {
+      const [dx, dy, dz] = directionOffset[dir];
+      const neighbor = this.world.getBlock([block.pos[0] + dx, block.pos[1] + dy, block.pos[2] + dz]);
+      cull[dir] = this.covers(block, dir) || !!neighbor && (fluidKindForBlockState(neighbor.state) === kind ||
+        (this.covers(neighbor, opposite[dir]) && (dir !== Direction.UP || heights.every(h => h === 1))));
+    }
+    const key = `${kind}|${getCullMask(cull)}|${heights.join(',')}`;
+    let mesh = this.fluidMeshCache.get(key);
+    if (!mesh) {
+      mesh = createFluidOverlayMesh(kind, fluidLevelForBlockState(block.state), this.resources, cull, heights);
+      mesh.computeNormals();
+      if (this.fluidMeshCache.size >= 2048) this.fluidMeshCache.delete(this.fluidMeshCache.keys().next().value!);
+      this.fluidMeshCache.set(key, mesh);
+    }
+    return mesh;
+  }
+
+  private alphaMode(quad: Quad, flags: BlockFlags | null) {
+    const cached = this.quadAlpha.get(quad);
+    if (cached) return cached;
+    const limits = quad.vertices()[0].textureLimit;
+    const fallback = flags?.semi_transparent ? 'translucent' : flags?.opaque ? 'opaque' : 'cutout';
+    const key = `${limits?.join(',')}|${fallback}`;
+    let mode = this.textureAlpha.get(key);
+    if (!mode) {
+      mode = classifyTextureAlpha(this.resources.getTextureAtlas(), limits, fallback);
+      if (flags?.semi_transparent && mode !== 'invisible') mode = 'translucent';
+      this.textureAlpha.set(key, mode);
+    }
+    this.quadAlpha.set(quad, mode);
+    return mode;
+  }
+
+  private faceCoverage(block: PlacedBlock) {
+    const key = block.nbt === undefined ? block.key : `${block.key}|${stateNbtKey(block.nbt)}`;
+    let coverage = this.faceCache.get(key);
+    if (coverage) return coverage;
+    coverage = {opaque: 0, visible: 0};
+    const name = block.state.getName(), definition = this.getBlockDefinition(name);
+    const meshes = [this.getSpecialMesh(block, {})];
+    if (definition) meshes.push(this.getDefinitionMesh(block, {}, definition));
+    for (const mesh of meshes) for (const quad of mesh.quads) {
+      const mode = this.alphaMode(quad, this.getBlockFlags(name));
+      if (mode === 'invisible') continue;
+      for (const [i, dir] of DIRECTIONS.entries()) {
+        if (!quadCoversUnitFace(quad, dir)) continue;
+        coverage.visible |= 1 << i;
+        if (mode === 'opaque') coverage.opaque |= 1 << i;
+      }
+    }
+    this.faceCache.set(key, coverage);
+    return coverage;
+  }
+
+  private covers(block: PlacedBlock, dir: Direction, includeTransparent = false) {
+    const faces = this.faceCoverage(block);
+    return !!((includeTransparent ? faces.visible : faces.opaque) & (1 << DIRECTIONS.indexOf(dir)));
+  }
+
+  private appendMesh(mesh: Mesh, pos: Vec3, solid: MeshDraft, transparent: MeshDraft, flags: BlockFlags | null) {
     if (mesh.isEmpty()) return;
     for (const quad of mesh.quads) {
+      const mode = this.alphaMode(quad, flags);
+      if (mode === 'invisible') continue;
+      const target = mode === 'translucent' ? transparent : solid;
       const base = target.vertices.length / 15;
       for (const vertex of quad.vertices()) {
         const texture = vertex.texture ?? [0, 0];
@@ -289,17 +388,10 @@ export class ChunkMeshBuilder {
       block.pos[1] + offset[1],
       block.pos[2] + offset[2],
     ];
-    const neighbor = this.world.getBlockState(neighborPos);
+    const neighbor = this.world.getBlock(neighborPos);
     if (!neighbor) return false;
 
-    const neighborFlags = this.getBlockFlags(neighbor.getName());
-    if (block.state.getName().equals(neighbor.getName()) && neighborFlags?.self_culling) {
-      return true;
-    }
-    if (neighborFlags?.opaque) {
-      return !(dir === Direction.UP && block.state.isWaterlogged());
-    }
-    return block.state.isWaterlogged() && neighbor.isWaterlogged();
+    return this.covers(neighbor, opposite[dir], block.state.getName().equals(neighbor.state.getName()));
   }
 
   private getBlockDefinition(id: Identifier) {

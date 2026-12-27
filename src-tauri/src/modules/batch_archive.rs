@@ -27,7 +27,7 @@ pub fn extension(name: &str) -> String {
 pub fn supported(name: &str) -> bool {
     matches!(
         extension(name).as_str(),
-        "litematic" | "schem" | "schematic" | "nbt" | "mcstructure" | "json"
+        "litematic" | "schem" | "schematic" | "nbt" | "mcstructure" | "json" | "bp"
     )
 }
 fn bounded_text(value: &str, limit: usize) -> String {
@@ -123,6 +123,25 @@ pub fn extract(
     max_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<ArchiveEntry>> {
+    let entries = extract_filtered(
+        source,
+        max_entries.min(FILE_LIMIT),
+        max_bytes,
+        cancel,
+        supported,
+    )?;
+    ensure!(!entries.is_empty(), "ZIP contains no supported blueprints");
+    Ok(entries)
+}
+
+/// Decode allowlisted entries in memory only. Never resolve archive paths on disk.
+pub(super) fn extract_filtered(
+    source: &[u8],
+    max_entries: usize,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+    accepts: impl Fn(&str) -> bool,
+) -> Result<Vec<ArchiveEntry>> {
     let max_bytes = max_bytes.min(INPUT_LIMIT);
     ensure!(
         source.len() <= ARCHIVE_LIMIT && source.len() >= 22,
@@ -180,7 +199,7 @@ pub fn extract(
         let local = u32_at(source, cursor + 42)? as usize;
         let disk = u16_at(source, cursor + 34)?;
         cursor = next;
-        if archive_name.ends_with('/') || !supported(&archive_name) {
+        if archive_name.ends_with('/') || !accepts(&archive_name) {
             continue;
         }
         ensure!(
@@ -191,10 +210,7 @@ pub fn extract(
             method == 0 || method == 8,
             "ZIP supports only stored/deflate entries"
         );
-        ensure!(
-            entries.len() < max_entries.min(FILE_LIMIT),
-            "batch file limit exceeded"
-        );
+        ensure!(entries.len() < max_entries, "batch file limit exceeded");
         ensure!(
             expanded <= max_bytes.saturating_sub(total),
             "ZIP expanded input limit exceeded"
@@ -269,7 +285,6 @@ pub fn extract(
         });
     }
     ensure!(cursor == central_end, "ZIP central directory size mismatch");
-    ensure!(!entries.is_empty(), "ZIP contains no supported blueprints");
     Ok(entries)
 }
 

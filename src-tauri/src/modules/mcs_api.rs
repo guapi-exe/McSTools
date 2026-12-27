@@ -1,7 +1,7 @@
 //! Read-only bridge to the developer API. Credentials stay in the native
 //! database/session, never in frontend settings, logs or cross-origin redirects.
 use crate::database::db_control::DatabaseState;
-use crate::modules::schematic::encode_uploaded_schematic;
+use crate::modules::schematic::import_native;
 use base64::Engine;
 use reqwest::{Client, Response, Url, header};
 use serde::Serialize;
@@ -346,6 +346,7 @@ fn source_filename(name: &str, format: &str) -> Result<String, McsApiError> {
         "world_edit" => "schem",
         "bedrock_edition" => "mcstructure",
         "mcedit" => "schematic",
+        "axiom" => "bp",
         _ => return Err(McsApiError::new("FORMAT", "软件尚不支持该蓝图格式")),
     };
     let safe: String = name
@@ -570,7 +571,7 @@ pub async fn import_mcs_blueprint(
     }
     // Parsing, compression and SQLite updates must not occupy the UI thread
     // or serialize millions of byte values through the WebView.
-    encode_uploaded_schematic(app, filename.clone(), data, false, -1)
+    import_native(app, filename.clone(), data)
         .await
         .map_err(|message| McsApiError::new("IMPORT", &format!("本地解析失败：{message}")))?;
     Ok(McsImportResult { filename, bytes })

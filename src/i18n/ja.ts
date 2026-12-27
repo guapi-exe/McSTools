@@ -287,6 +287,21 @@ export default {
     noChartData: 'チャート表示可能なデータなし'
   },
   toolsThreeD: {
+    orbitMode: '周回視点から自由視点に切り替え',
+    flyMode: '自由視点から周回視点に切り替え',
+    preview: '構造プレビュー',
+    fitView: '全体を表示',
+    isometricView: '等角投影',
+    focusSelection: '選択範囲にフォーカス',
+    grid: 'グリッド',
+    searchMaterials: '材料名または ID で検索',
+    noMaterials: '該当する材料がありません',
+    slice_all: 'すべて',
+    slice_range: '指定層まで',
+    slice_single: '単層',
+    previousLayer: '前の層',
+    nextLayer: '次の層',
+    exportMenu: 'エクスポート',
     largeSizeSingleLayer: '設計図が大きすぎるため、単層表示がデフォルトで有効になりました',
     error: 'エラーが発生しました: {error}',
     currentLayer: '現在の層',
@@ -423,7 +438,7 @@ export default {
     },
     theme: {
       title: 'テーマ追従',
-      autoTheme: 'システムテーマ追従を有効にする（ページテーマがWindowsテーマの変更に追従します）'
+      autoTheme: 'システムのテーマに合わせる'
     },
     resources: {
       title: 'リソースファイル',

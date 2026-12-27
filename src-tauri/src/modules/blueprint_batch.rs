@@ -506,6 +506,7 @@ fn parse_source(name: &str, bytes: &[u8]) -> Result<(SchematicData, Option<i32>)
     let limits = ParseLimits::default();
     limits.validate_input(bytes.len())?;
     Ok(match archive::extension(name).as_str() {
+        "bp" => crate::axiom::parse(bytes, &limits)?,
         "nbt" => {
             let s = CreateSchematic::new_from_bytes(bytes)?;
             (
@@ -628,6 +629,7 @@ pub async fn pick_blueprint_batch_files(
                     "schematic",
                     "nbt",
                     "mcstructure",
+                    "bp",
                     "json",
                     "zip",
                 ],
@@ -952,6 +954,7 @@ mod tests {
             (4, 2, None),
             (5, -1, None),
             (6, -1, Some(5)),
+            (7, -1, Some(3465)),
         ] {
             let input =
                 blueprint_export::encode(&source, &options(format, subtype, version), Some(3578))

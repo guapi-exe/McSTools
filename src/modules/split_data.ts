@@ -16,7 +16,7 @@ interface SchematicReplacementParams {
     splitType: number;
     splitNumber: number;
     airFrame: boolean;
-    vType?: number;
+    vType: number;
 }
 
 const getExtensions = (type: number): string => {
@@ -27,6 +27,7 @@ const getExtensions = (type: number): string => {
         case 4: return '.json';
         case 5: return '.mcstructure';
         case 6: return '.schematic';
+        case 7: return '.bp';
         default: return '.unknown';
     }
 };
@@ -34,7 +35,7 @@ export const splitSchematicParts = async (
     params: SchematicReplacementParams
 ): Promise<SchematicPartFile[]> => {
     try {
-        const parts = await invoke<[]>(`schematic_split`, {
+        const parts = await invoke<[number, SizeInfo, number[]][]>(`schematic_split`, {
             schematicId: params.schematicId,
             splitType: params.splitType,
             splitNumber: params.splitNumber,
@@ -54,7 +55,7 @@ export const splitSchematicParts = async (
             if (params.splitType === 3 && Number.isInteger(sqrt)) {
                 const row = Math.floor(index / sqrt) + 1;
                 const col = (index % sqrt) + 1;
-                fileName = `schematic_part_${row}*${col}${extension}`;
+                fileName = `schematic_part_${row}x${col}${extension}`;
             } else {
                 fileName = `schematic_part_${index}${extension}`;
             }

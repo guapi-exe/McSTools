@@ -6,7 +6,7 @@
         <v-main>
           <div class="scroll-container">
             <router-view v-slot="{ Component, route }">
-              <Transition :name="transitionName" @enter="applyPendingScroll">
+              <Transition :css="false" @enter="enterPage" @leave="leavePage">
                 <KeepAlive :max="8" :include="keepAliveNames">
                   <component
                       :is="Component"
@@ -19,115 +19,67 @@
         </v-main>
       </div>
     </v-theme-provider>
-    <ScrollRail target=".scroll-container" offset="calc(var(--v-layout-left, 72px) + 4px)" />
+    <ScrollRail target=".scroll-container" position="right" offset="2px" />
     <McsConnection />
-    <v-dialog v-model="updateDialog" max-width="500">
-      <v-card
-          class="v-theme--custom"
-          :style="{ '--surface-alpha': opacity }"
-      >
-        <v-card-title class="headline">
-          <v-icon class="mr-2">mdi-update</v-icon>
-          {{ $t('updater.dialog.title', { version: updateInfo?.version ?? '-' }) }}
-        </v-card-title>
-
-        <v-card-text>
-          <div v-if="updateState === UpdateState.Pending">
-            <p>{{ $t('updater.dialog.releaseDate', { date: updateInfo?.date ?? '-' }) }}</p>
-            <pre>{{ updateInfo?.body }}</pre>
-          </div>
-
-          <div v-else-if="updateState === UpdateState.Downloading">
-            <v-progress-linear
-                :model-value="updateProgress"
-                :indeterminate="updateTotalBytes === null"
-                color="info"
-                height="25"
-                striped
-            >
-              <strong>{{ updateTotalBytes === null ? $t('updater.dialog.downloading') : `${updateProgress}%` }}</strong>
-            </v-progress-linear>
-            <div class="text-body-2 mt-3">
-              {{ updateStatusText }}
-            </div>
-            <div class="text-caption mt-2">
-              {{ $t('updater.dialog.downloaded') }}: {{ formatBytes(updateDownloadedBytes) }}
-              <span v-if="updateTotalBytes !== null"> / {{ formatBytes(updateTotalBytes) }}</span>
-            </div>
-            <div class="text-caption mt-1">
-              {{ $t('updater.dialog.speed') }}: {{ formatSpeed(updateDownloadSpeed) }}
-            </div>
-            <div class="text-caption mt-1">
-              {{ $t('updater.dialog.eta') }}: {{ formatRemainingTime(updateRemainingSeconds, updateTotalBytes) }}
-            </div>
-          </div>
-
-          <div v-else-if="updateState === UpdateState.Installing" class="installing-state">
-            <v-progress-circular
-                indeterminate
-                color="info"
-                size="48"
-                width="5"
-            />
-            <div class="text-body-1 mt-4 font-weight-medium">
-              {{ updateStatusText }}
-            </div>
-            <div class="text-caption mt-2 text-medium-emphasis">
-              {{ $t('updater.dialog.installingHint') }}
-              <span class="installing-dots" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </span>
-            </div>
-          </div>
+    <v-dialog :model-value="!!duplicateImport" max-width="460" persistent>
+      <v-card v-if="duplicateImport" class="duplicate-import">
+        <v-card-title>{{ $t('desktop.duplicateFound') }}</v-card-title>
+        <v-card-text class="text-break">
+          {{ $t('desktop.duplicateOf', {name: duplicateImport.name, id: duplicateImport.id}) }}
+          <v-checkbox v-if="duplicateImport.remaining" v-model="applyToDuplicates" density="compact" class="mt-3" hide-details :label="$t('desktop.applyDuplicates')" />
         </v-card-text>
-
         <v-card-actions>
-          <v-btn
-              v-if="updateState === UpdateState.Pending"
-              color="info"
-              @click="confirmUpdate"
-          >
-            立即更新
-          </v-btn>
-          <v-btn
-              text
-              :disabled="updateState === UpdateState.Installing"
-              @click="updateDialog = false"
-          >
-            {{ updateState === UpdateState.Pending ? '稍后提醒' : '后台下载' }}
-          </v-btn>
+          <v-spacer />
+          <v-btn @click="resolveDuplicate(true)">{{ $t('desktop.keepDuplicate') }}</v-btn>
+          <v-btn color="primary" variant="flat" @click="resolveDuplicate(false)">{{ $t('desktop.skipDuplicate') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
-
-    <v-dialog v-model="restartDialog" max-width="400">
-      <v-card>
-        <v-card-title class="headline">
-          <v-icon color="success" class="mr-2">mdi-check-circle</v-icon>
-          {{ $t('updater.restart.title') }}
+    <v-dialog v-model="updateDialog" max-width="548" scrollable :persistent="updateState === UpdateState.Installing">
+      <v-card class="app-update">
+        <v-card-title>
+          <v-icon color="primary" icon="mdi-tray-arrow-down" class="mr-2"/>
+          {{ $t('updater.dialog.title', {version: updateInfo?.version ?? '—'}) }}
         </v-card-title>
-
         <v-card-text>
-          <div>{{ $t('updater.restart.installedComplete') }}</div>
-          <div class="text-caption mt-2 text-medium-emphasis">
-            {{ $t('updater.restart.autoRestart', { seconds: restartCountdownSeconds }) }}
-          </div>
+          <template v-if="updateState === UpdateState.Pending">
+            <p v-if="updateInfo?.date" class="ui-muted">{{ $t('updater.dialog.releaseDate', {date: updateInfo.date}) }}</p>
+            <div v-if="updateInfo?.body" class="release-notes">{{ updateInfo.body }}</div>
+          </template>
+          <section v-else-if="updateState === UpdateState.Downloading" class="update-download">
+            <div class="section-heading"><span>{{ updateStatusText }}</span><strong>{{ updateTotalBytes === null ? $t('updater.dialog.downloading') : `${updateProgress}%` }}</strong></div>
+            <v-progress-linear :model-value="updateProgress" :indeterminate="updateTotalBytes === null" color="primary" height="7" rounded :aria-label="$t('updater.dialog.downloading')"/>
+            <dl>
+              <div><dt>{{ $t('updater.dialog.downloaded') }}</dt><dd>{{ formatBytes(updateDownloadedBytes) }}<span v-if="updateTotalBytes !== null"> / {{ formatBytes(updateTotalBytes) }}</span></dd></div>
+              <div><dt>{{ $t('updater.dialog.speed') }}</dt><dd>{{ formatSpeed(updateDownloadSpeed) }}</dd></div>
+              <div><dt>{{ $t('updater.dialog.eta') }}</dt><dd>{{ formatRemainingTime(updateRemainingSeconds, updateTotalBytes) }}</dd></div>
+            </dl>
+          </section>
+          <section v-else-if="updateState === UpdateState.Installing" class="installing-state" role="status">
+            <v-progress-circular indeterminate color="primary" size="36" width="3"/>
+            <strong>{{ updateStatusText }}</strong>
+            <span class="ui-muted">{{ $t('updater.dialog.installingHint') }}</span>
+          </section>
         </v-card-text>
-
+        <v-card-actions v-if="updateState !== UpdateState.Installing" class="flex-wrap">
+          <v-btn v-if="updateState === UpdateState.Pending" variant="text" prepend-icon="mdi-github" @click="openLink(releasePage)">{{ $t('desktop.manualDownload') }}</v-btn>
+          <v-spacer/>
+          <v-btn variant="text" @click="updateDialog = false">{{ $t(updateState === UpdateState.Pending ? 'updater.dialog.remindLater' : 'updater.dialog.backgroundDownload') }}</v-btn>
+          <v-btn v-if="updateState === UpdateState.Pending" color="primary" variant="flat" @click="confirmUpdate">{{ $t('updater.dialog.updateNow') }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+    <v-dialog v-model="restartDialog" max-width="438" :persistent="restarting">
+      <v-card>
+        <v-card-title><v-icon color="success" icon="mdi-check-circle-outline" class="mr-2"/>{{ $t('updater.restart.title') }}</v-card-title>
+        <v-card-text>
+          <p>{{ $t('updater.restart.installedComplete') }}</p>
+          <p class="ui-muted mt-2" v-if="restartCountdownSeconds">{{ $t('updater.restart.autoRestart', {seconds: restartCountdownSeconds}) }}</p>
+        </v-card-text>
         <v-card-actions>
-          <v-btn
-              color="info"
-              @click="relaunch()"
-          >
-            {{ $t('updater.restart.restartNow') }}
-          </v-btn>
-          <v-spacer />
-          <v-btn
-              text
-              @click="restartDialog = false"
-          >
-            {{ $t('updater.restart.restartLater') }}
-          </v-btn>
+          <v-spacer/>
+          <v-btn :disabled="restarting" @click="restartDialog = false">{{ $t('updater.restart.restartLater') }}</v-btn>
+          <v-btn color="primary" variant="flat" :loading="restarting" @click="restartNow">{{ $t('updater.restart.restartNow') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -144,12 +96,13 @@
         <v-icon icon="mdi-arrow-up" />
       </v-fab>
     </v-fab-transition>
-    <v-fab v-if="change_data"
+    <v-fab v-if="change_data && ($route.name !== 'tools' || activeTools !== 'data')"
+           :aria-label="$t('desktop.fieldSave')"
            icon="mdi-content-save-all-outline"
            location="right bottom"
-           size="large"
+           size="default"
            :app="true"
-           color="info"
+           color="primary"
            @click="showSaveDialog = true"
     ></v-fab>
   </v-app>
@@ -167,16 +120,19 @@ import {useTheme} from "vuetify/framework";
 import {useI18n} from 'vue-i18n'
 import {normalizeAppLocale} from './i18n/locale'
 import {backgroundOpacity, backgroundUrl, initTheme, layoutMode, opacity, resolveBackgroundLayout} from "./modules/theme.ts";
-import {applyPendingScroll, onPageChange, transitionName} from "./modules/page_transition.ts";
+import {enterPage, leavePage, onPageChange} from "./modules/page_transition.ts";
 import {invoke} from "@tauri-apps/api/core";
 import {fetchJeBlocks, jeBlocks} from "./modules/je_blocks.ts";
 import {fetchUserData} from "./modules/user_data.ts";
-import {relaunch} from "@tauri-apps/plugin-process";
 import {appData, getAppVersion} from "./modules/app_data.ts";
+import {duplicateImport, applyToDuplicates, resolveDuplicate} from './modules/upload_schematic'
 import {
   checkUpdate,
+  releasePage,
   confirmUpdate,
   restartDialog,
+  restarting,
+  restartNow,
   restartCountdownSeconds,
   updateDialog,
   updateDownloadedBytes,
@@ -189,8 +145,9 @@ import {
   updateTotalBytes,
   UpdateState
 } from "./modules/chuck_update.ts";
-import {detectTheme} from "./modules/others.ts";
+import {clearThemeListeners, detectTheme, openLink} from "./modules/others.ts";
 import {change_data, showSaveDialog} from "./modules/snbt_to_json.ts";
+import {activeTools} from './modules/tools_data';
 
 type IdleCapableWindow = Window & {
   requestIdleCallback?: (callback: IdleRequestCallback, options?: IdleRequestOptions) => number
@@ -207,7 +164,11 @@ const keepAliveNames = [
   'homeViews', 'toolsViews', 'schematicsViews', 'individuationViews',
   'reportViews', 'aboutViews', 'othersViews', 'settingViews',
 ]
-router.afterEach((to, from) => onPageChange(to, from))
+const removePageHook = router.afterEach((to, from, failure) => {
+  if (!failure) onPageChange(to, from)
+})
+onUnmounted(removePageHook)
+onUnmounted(clearThemeListeners)
 
 const backgroundStyle = ref({
   backgroundColor: '',
@@ -222,6 +183,9 @@ const backgroundStyle = ref({
 
 const showBackToTop = ref(false)
 const { locale, t: $t } = useI18n()
+watchEffect(() => {
+  document.documentElement.lang = locale.value === 'zh_tw' ? 'zh-TW' : locale.value === 'zh' ? 'zh-CN' : locale.value
+})
 
 const formatBytes = (bytes: number | null) => {
   if (bytes === null || Number.isNaN(bytes)) {
@@ -328,22 +292,10 @@ const scrollToTop = () => {
   const mainContent = document.querySelector('.scroll-container') as HTMLElement | null
   if (!mainContent) return
 
-  const startPosition = mainContent.scrollTop
-  const startTime = performance.now()
-
-  const animate = (currentTime: number) => {
-    const elapsed = currentTime - startTime
-    const progress = Math.min(elapsed / 600, 1)
-    const ease = 1 - Math.pow(1 - progress, 4)
-
-    mainContent.scrollTop = startPosition * (1 - ease)
-
-    if (progress < 1) {
-      requestAnimationFrame(animate)
-    }
-  }
-
-  requestAnimationFrame(animate)
+  mainContent.scrollTo({
+    top: 0,
+    behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+  })
 }
 onUnmounted(() => {
   const mainContent = document.querySelector('.scroll-container')
@@ -386,7 +338,7 @@ onMounted(async () => {
   })
   const [storedLocaleValue, storedThemeValue, storedAutoUpdate] = await Promise.all([
     appStore.get('locale', 'zh-CN'),
-    appStore.get('selectedTheme', 'blue'),
+    appStore.get('selectedTheme', 'mcs'),
     appStore.get('autoUpdate', true),
   ])
 
@@ -407,57 +359,11 @@ onMounted(async () => {
 </script>
 
 <style lang="scss">
-::-webkit-scrollbar {
-  width: 0 !important;
-}
-::-webkit-scrollbar {
-  width: 0 !important;height: 0;
-}
-
-.installing-state {
-  min-height: 150px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-}
-
-.installing-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: 6px;
-}
-
-.installing-dots span {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.3;
-  animation: installing-dot-pulse 1.2s infinite ease-in-out;
-}
-
-.installing-dots span:nth-child(2) {
-  animation-delay: 0.2s;
-}
-
-.installing-dots span:nth-child(3) {
-  animation-delay: 0.4s;
-}
-
-@keyframes installing-dot-pulse {
-  0%, 80%, 100% {
-    transform: scale(0.8);
-    opacity: 0.3;
-  }
-
-  40% {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
+.app-update .release-notes { margin-top: 15px; padding: 16px 18px; line-height: 1.7; background: var(--ui-soft); white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 10px; }
+.update-download { display: grid; gap: 16px; }
+.update-download dl > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; padding-block: 6px; font-size: .9rem; }
+.update-download dt { color: var(--ui-muted); }
+.installing-state { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 16px 0; }
 </style>
 <style lang="css" src="./assets/css/app.css"></style>
 <style lang="scss" src="./assets/css/main.scss"></style>
@@ -466,3 +372,4 @@ onMounted(async () => {
 <style lang="css" src="./assets/css/views.css"></style>
 <style lang="css" src="./assets/css/loading.css"></style>
 <style lang="css" src="./assets/css/fonts.css"></style>
+<style lang="css" src="./assets/css/workspace.css"></style>

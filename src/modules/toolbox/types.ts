@@ -63,6 +63,9 @@ export interface MapArtInput {
 export interface MapArtResult {
   /** Palette index for each visible pixel, shared by texture preview and export. */
   indices: Uint16Array
+  /** Resolved depth of the visible surface, including any backing layer. */
+  elevations: Uint16Array
+  axis: MapArtSettings['axis']
   image: Uint8ClampedArray
   width: number
   height: number

@@ -158,10 +158,11 @@ impl ToBgSchematic {
         Value::List(palette)
     }
 
-    pub fn bg_palette_type2(&self) -> Value {
+    fn bg_palette_type2(&self) -> Result<Value, SchematicError> {
         let mut palette = Vec::new();
         let mut count = 1;
         for block in &self.unique_block_states {
+            let block = super::legacy_states::encode(block)?;
             let mut compound = HashMap::new();
             let mut map_state = HashMap::new();
             map_state.insert("Name".to_string(), Value::String(block.id.name.to_string()));
@@ -179,7 +180,7 @@ impl ToBgSchematic {
             count += 1;
         }
 
-        Value::List(palette)
+        Ok(Value::List(palette))
     }
 
     pub fn get_block_id_list(&self) -> Vec<i32> {
@@ -251,54 +252,30 @@ impl ToBgSchematic {
             .collect()
     }
 
-    pub fn get_block_and_pos(&self) -> (Vec<i32>, Vec<i32>) {
-        let total_blocks = (self.length * self.width * self.height) as usize;
-        let air_index = self.air_index as i32;
-        let atomic_block_list: Vec<AtomicI32> =
-            (0..total_blocks).map(|_| AtomicI32::new(0)).collect();
-        let atomic_block_list = Arc::new(atomic_block_list);
-        let atomic_block_pos_list: Vec<AtomicI32> =
-            (0..total_blocks).map(|_| AtomicI32::new(0)).collect();
-        let atomic_block_pos_list = Arc::new(atomic_block_pos_list);
-
-        self.blocks.par_iter().for_each(|block| {
-            let dx = block.pos.x - self.start_pos.x;
-            let dy = block.pos.y - self.start_pos.y;
-            let dz = block.pos.z - self.start_pos.z;
-
-            let id = (dy * self.width * self.length) + (dz * self.width) + dx;
-
-            if id >= 0 && (id as usize) < atomic_block_list.len() {
-                let state_id = self
-                    .block_state_to_index
-                    .get(&block.block)
-                    .map(|v| *v as i32)
-                    .unwrap_or(air_index);
-                let pos_id = rel_pos_to_int(
-                    self.start_pos,
-                    BlockPos {
-                        x: block.pos.x,
-                        y: block.pos.y,
-                        z: block.pos.z,
-                    },
-                );
-                atomic_block_list[id as usize].store(state_id + 1, Ordering::Relaxed);
-                atomic_block_pos_list[id as usize].store(pos_id, Ordering::Relaxed);
+    // 1.12 stores parallel lists of *placed* blocks. Empty space must not
+    // become a reference to the unassigned slot 0 at the origin.
+    fn get_block_and_pos(&self) -> Result<(Vec<i32>, Vec<i32>), SchematicError> {
+        if self.unique_block_states.len() > i16::MAX as usize {
+            return Err(SchematicError::InvalidFormat(
+                "1.12 Building Gadgets palette exceeds 32767 states",
+            ));
+        }
+        if self.width > 128 || self.height > 128 || self.length > 128 {
+            return Err(SchematicError::InvalidFormat(
+                "1.12 Building Gadgets relative coordinates exceed signed byte range",
+            ));
+        }
+        let mut slots = Vec::with_capacity(self.blocks.len());
+        let mut positions = Vec::with_capacity(self.blocks.len());
+        for record in &self.blocks {
+            let index = self.block_state_to_index[&record.block];
+            if index == self.air_index {
+                continue;
             }
-        });
-
-        (
-            Arc::try_unwrap(atomic_block_list)
-                .unwrap()
-                .into_iter()
-                .map(|atomic| atomic.into_inner())
-                .collect(),
-            Arc::try_unwrap(atomic_block_pos_list)
-                .unwrap()
-                .into_iter()
-                .map(|atomic| atomic.into_inner())
-                .collect(),
-        )
+            slots.push(index as i32 + 1);
+            positions.push(rel_pos_to_int(self.start_pos, record.pos));
+        }
+        Ok((slots, positions))
     }
 
     pub fn to_base64(&self, value: &Value) -> Result<String, SchematicError> {
@@ -389,8 +366,8 @@ impl ToBgSchematic {
         start_pos.insert("Z".to_string(), Value::Int(self.start_pos.z));
         tag.insert("startPos".to_string(), Compound(start_pos));
         tag.insert("endPos".to_string(), Compound(end_pos));
-        tag.insert("mapIntState".to_string(), self.bg_palette_type2());
-        let (state_int_array, pos_int_array) = self.get_block_and_pos();
+        let (state_int_array, pos_int_array) = self.get_block_and_pos()?;
+        tag.insert("mapIntState".to_string(), self.bg_palette_type2()?);
         tag.insert(
             "stateIntArray".to_string(),
             Value::IntArray(fastnbt::IntArray::new(state_int_array)),

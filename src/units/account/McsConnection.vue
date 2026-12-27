@@ -18,25 +18,38 @@ async function disconnect() {
 }
 </script>
 <template>
-  <v-dialog v-model="mcsConnectionDialog" max-width="600" :persistent="mcsConnectionBusy">
-    <v-card class="v-theme--custom" title="蓝图站账户与连接" prepend-icon="mdi-cloud-check-outline">
+  <v-dialog v-model="mcsConnectionDialog" max-width="540" :persistent="mcsConnectionBusy" scrollable>
+    <v-card class="site-dialog">
+      <v-card-title class="section-heading">
+        {{ $t('desktop.siteAccount') }}
+        <v-btn icon="mdi-close" size="small" variant="text" :disabled="mcsConnectionBusy" :aria-label="$t('desktop.close')" @click="mcsConnectionDialog = false" />
+      </v-card-title>
       <v-card-text>
-        <v-alert variant="tonal" color="info" class="mb-4">
-          <div class="font-weight-medium">{{ mcsStatusLabel }}</div>
-          <div v-if="mcsBlueprintCount != null" class="text-body-2 mt-1">我的站点蓝图：{{ mcsBlueprintCount }} 项</div>
-        </v-alert>
-        <p class="text-body-2 mb-3">请使用包含 account:read、public:read 权限的 API Key。</p>
-        <v-text-field v-model="keyInput" :label="mcsSaved ? '更换 API Key' : 'API Key'" type="password" autocomplete="off" spellcheck="false" variant="outlined" :disabled="mcsConnectionBusy" hide-details @keyup.enter="connect" />
+        <div class="connection-status" role="status">
+          <v-icon size="25" :icon="mcsStatus === 'connected' ? 'mdi-cloud-check-outline' : 'mdi-cloud-outline'" :color="mcsStatus === 'connected' ? 'primary' : undefined" />
+          <div>
+            <strong>{{ mcsStatusLabel }}</strong>
+            <p v-if="mcsBlueprintCount != null" class="ui-muted">{{ $t('desktop.siteCount',{count:mcsBlueprintCount.toLocaleString()}) }}</p>
+          </div>
+          <v-spacer/>
+          <v-btn variant="text" size="small" append-icon="mdi-open-in-new" @click="openLink('https://www.mcschematic.top/account')">{{ $t('desktop.siteOpenAccount') }}</v-btn>
+        </div>
+        <v-text-field v-model="keyInput" :label="mcsSaved ? $t('desktop.siteChangeKey') : 'API Key'" type="password" autocomplete="off" spellcheck="false" variant="outlined" prepend-inner-icon="mdi-key-outline" :disabled="mcsConnectionBusy" hide-details @keyup.enter="connect" />
+        <div class="api-scopes">{{ $t('desktop.siteScopes') }} <code>account:read</code><code>public:read</code></div>
         <v-alert v-if="error || mcsConnectionError" type="warning" variant="tonal" class="mt-3" density="compact">{{ error || mcsConnectionError }}</v-alert>
       </v-card-text>
-      <v-card-actions class="flex-wrap ga-1 px-4 pb-4">
-        <v-btn variant="text" @click="openLink('https://www.mcschematic.top/account')">前往站点</v-btn>
-        <v-btn v-if="mcsSaved" color="warning" :disabled="mcsConnectionBusy" @click="disconnect">断开连接</v-btn>
+      <v-card-actions class="flex-wrap">
+        <v-btn v-if="mcsSaved" color="error" variant="text" :disabled="mcsConnectionBusy" @click="disconnect">{{ $t('desktop.siteDisconnect') }}</v-btn>
         <v-spacer />
-        <v-btn v-if="(mcsSaved && mcsStatus !== 'connected') || mcsConnectionError" :disabled="mcsConnectionBusy || mcsStatus === 'checking' || mcsStatus === 'restoring'" @click="refreshMcsConnection">重试连接</v-btn>
-        <v-btn :disabled="mcsConnectionBusy" @click="mcsConnectionDialog = false">关闭</v-btn>
-        <v-btn color="info" :loading="mcsConnectionBusy" :disabled="!keyInput.trim()" @click="connect">保存并连接</v-btn>
+        <v-btn v-if="(mcsSaved && mcsStatus !== 'connected') || mcsConnectionError" variant="outlined" :disabled="mcsConnectionBusy || mcsStatus === 'checking' || mcsStatus === 'restoring'" @click="refreshMcsConnection">{{ $t('desktop.retry') }}</v-btn>
+        <v-btn color="primary" variant="flat" :loading="mcsConnectionBusy" :disabled="!keyInput.trim()" @click="connect">{{ $t('desktop.siteConnect') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 </template>
+<style scoped>
+.connection-status { display: flex; align-items: center; gap: 12px; padding: 12px 10px 12px 16px; border-radius: 10px; background: var(--ui-soft); margin-bottom: 22px; }
+.api-scopes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: .85rem; margin-top: 12px; color: var(--ui-muted); }
+.api-scopes code { padding: 2px 6px; border-radius: 5px; background: var(--ui-soft); font-size: .82rem; user-select: text; }
+.site-dialog .v-card-actions { border-top: 1px solid var(--ui-line); }
+</style>

@@ -32,6 +32,7 @@ test('all four desktop languages compile and preserve every placeholder', () => 
 });
 
 const components = [
+  'schematics/McsLibrary.vue', 'schematics/CmsLibrary.vue', 'schematics/localData.vue',
   'tools/BlueprintEditor.vue', 'tools/BlueprintExportPanel.vue', 'tools/BlueprintFormatFields.vue',
   'others/GeneratedBlueprintExport.vue', 'others/ToolPalettePicker.vue', 'others/mapImage2d.vue',
   'others/modelToSchem.vue', 'others/ToolModelPreview.vue', 'others/BlueprintBatchConverter.vue',

@@ -3,33 +3,32 @@
 import {batchExportSchematics, copySchematic} from "../../modules/copy_file.ts";
 import {
   fetchDistinctGameVersions,
-  fetchSchematicCount,
+  fetchSchematicCategoryCounts,
   fetchSchematics,
   SchematicsData,
-  schematicTypeList
+  schematicTypeName
 } from "../../modules/schematics_data.ts";
-import {computed, onActivated, onBeforeUnmount, onMounted, ref, watch} from "vue";
+import {computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch} from "vue";
 import dayjs from "dayjs";
-import {clear_tools, fetch_data} from "../../modules/tools_data.ts";
-import {activeTab} from "../../modules/layout.ts";
+import {clear_tools, schematic_id} from '../../modules/tools_data'
+import {openBlueprint} from '../../modules/open_blueprint'
+import {hasNextPage, mergeRows} from '../../modules/library_pages'
+import {blueprintFormats} from '../../modules/blueprint_formats'
+import FormatIcon from './FormatIcon.vue'
 import {fetchUserClassification, userData} from "../../modules/user_data.ts";
-import {delete_schematic} from "../../modules/delete_schematic.ts";
-import {useRouter} from "vue-router";
-import createImg from "../../static/img/create.jpg";
-import lmImg from "../../static/img/Litematica.jpg";
-import bgImg from "../../static/img/bg.jpg";
-import weImg from "../../static/img/wordEdit.png";
-import beImg from "../../static/img/grass_block.png";
-import {selectClassification, selectLoading, toast} from "../../modules/others.ts";
+import {delete_schematic, deleteSchematics} from "../../modules/delete_schematic.ts";
+import {useRoute, useRouter} from 'vue-router'
+import {selectClassification, toast} from '../../modules/others'
 import {update_schematic_name, update_user_classification} from "../../modules/update_schematic.ts";
 import {useI18n} from "vue-i18n";
-import {localSchematicsRefreshVersion} from "../../modules/upload_schematic.ts";
-import ScrollRail from "../../layout/ScrollRail.vue";
+import {localSchematicsRefreshVersion, uploadStatus} from '../../modules/upload_schematic'
 
 const BULK_PAGE_SIZE = 100
 
 const router = useRouter()
-const loadState = ref()
+const route = useRoute()
+const viewport = ref<{scrollToIndex(index: number): void}>()
+const loadFailed = ref(false)
 const autoPage = ref(1)
 const total = ref(0)
 const pageSize = ref(20)
@@ -42,17 +41,59 @@ const gameVersionOptions = ref<string[]>([])
 const showDeleteDialog = ref(false)
 const showDeleteDialog2 = ref(false)
 const showBatchDeleteDialog = ref(false)
-const selectedBpId = ref(null)
+const selectedBpId = ref<number>()
 const draggingOverId = ref<number | null>(null)
 const selectedBpName = ref('')
 const hasMore = ref(true);
 const isDraggingTag = ref(false)
 const rail_e = ref(true) // rail 折叠状态
-const panelExpanded = ref(false)
 const isLoading = ref(false);
-const open = ref(false);
 const checks = ref(false);
 const tags = ref<string[]>([])
+const allCategoryOption = ref<{ $el: HTMLElement }>()
+const categoryViewport = ref<{ $el: HTMLElement; scrollToIndex(index: number): void }>()
+let categoryFocusObserver: MutationObserver | undefined
+function stopWaitingForCategory() {
+  categoryFocusObserver?.disconnect()
+  categoryFocusObserver = undefined
+}
+onDeactivated(stopWaitingForCategory)
+onBeforeUnmount(stopWaitingForCategory)
+
+function moveCategoryFocus(event: KeyboardEvent, tag: string) {
+  const index = tags.value.indexOf(tag)
+  const destinations: Record<string, number> = {
+    ArrowDown: index + 1, ArrowUp: index - 1, Home: -1, End: tags.value.length - 1,
+  }
+  if (!(event.key in destinations) || !categoryViewport.value) return
+  const next = Math.min(tags.value.length - 1, Math.max(-1, destinations[event.key]))
+  event.preventDefault()
+  event.stopPropagation()
+  stopWaitingForCategory()
+  if (next === -1) {
+    allCategoryOption.value?.$el.focus()
+    return
+  }
+  const name = tags.value[next]
+  const viewport = categoryViewport.value.$el
+  const selector = `[data-category="${CSS.escape(name)}"]`
+  const mounted = viewport.querySelector<HTMLElement>(selector)
+  if (mounted) mounted.focus()
+  else {
+    const origin = document.activeElement
+    // Virtual rows may be mounted in a detached fragment. Focus after the
+    // scroller has actually inserted the destination into its viewport.
+    categoryFocusObserver = new MutationObserver(() => {
+      const target = viewport.querySelector<HTMLElement>(selector)
+      if (!target) return
+      stopWaitingForCategory()
+      const focus = document.activeElement
+      if (focus === origin || (focus === document.body && !origin?.isConnected)) target.focus()
+    })
+    categoryFocusObserver.observe(viewport, {childList: true, subtree: true})
+    categoryViewport.value.scrollToIndex(next)
+  }
+}
 const selectedIds = ref<number[]>([])
 
 type DisplaySchematicsData = SchematicsData & {
@@ -61,14 +102,18 @@ type DisplaySchematicsData = SchematicsData & {
   displayVisibleTags: string[]
   displayExtraTagCount: number
   displayUpdatedAt: string
-  displayTypeLabel: string
-  displayImage: string
 }
 
-const schematics = ref<DisplaySchematicsData[]>([])
+const schematics = shallowRef<DisplaySchematicsData[]>([])
 const showCreateTagDialog = ref(false);
-const newTagName = ref('');
-const countMap = ref<Record<string, number>>({});
+const newTagName = ref<string | null>('')
+const normalizedTag = computed(() => newTagName.value?.trim().replace(/,/g, '，') ?? '')
+const categoryBusy = ref(false)
+const deletingOne = ref(false)
+const countMap = shallowRef(new Map<string, number>())
+let countsRevision = 0
+let loadedCountsRevision = -1
+let pendingCountsRevision = -1
 const lastHandledRefreshVersion = ref(0)
 const selectingAll = ref(false)
 const exportingSelected = ref(false)
@@ -81,12 +126,6 @@ const { t: $t, locale } = useI18n()
 let reloadToken = 0
 let lastRequestedQueryKey = ''
 let keywordReloadTimer: number | null = null
-
-const keepActionMenuOpen = () => {
-  requestAnimationFrame(() => {
-    open.value = true
-  })
-}
 
 const getCurrentClassification = () => {
   const value = selectClassification.value
@@ -132,30 +171,12 @@ const parseDimensions = (sizeStr: string) => {
   const [length, width, height] = sizeStr.split(',').map(Number);
   return [`${length}`, `${width}`, `${height}`]
 };
-const IMAGE_MAPPING: Record<number, string> = {
-  1: createImg,
-  2: lmImg,
-  3: weImg,
-  4: bgImg,
-  5: beImg,
-  6: weImg
-};
-const selectSchematic = async(id: number) => {
-  try{
-    selectLoading.value = true
-    clear_tools()
-    // Navigate first — the editor opens instantly and the (deduped) data
-    // fetch streams in behind it, instead of freezing the library page while
-    // five payloads parse on the main thread.
-    void router.push("/tools")
-    activeTab.value = 'tools'
-    await fetch_data(id)
-  }catch (e){
-    console.log(e)
-  }finally {
-    selectLoading.value = false
+function selectSchematic(id: number) {
+  if (checks.value) {
+    selectedIds.value = selectedIdSet.value.has(id) ? selectedIds.value.filter(value => value !== id) : [...selectedIds.value, id]
+    return
   }
-
+  void openBlueprint(router, id, route.query.tab === 'threeD' ? 'threeD' : 'schematic')
 }
 const reload = async () => {
   if (keywordReloadTimer !== null) {
@@ -168,6 +189,8 @@ const reload = async () => {
   lastRequestedQueryKey = queryKey
 
   autoPage.value = 1
+  loadFailed.value = false
+  jumpPageInput.value = ''
   hasMore.value = true
   selectedIds.value = []
   // Keep the previous page visible while the new query is loading.  Replacing
@@ -188,12 +211,12 @@ const reload = async () => {
     schematics.value = decorateSchematics(data)
     total.value = totalCount
     autoPage.value = 2
-    hasMore.value = schematics.value.length < totalCount;
-    if (!hasMore.value) loadState.value?.('empty');
-    else loadState.value?.('ok');
+    hasMore.value = hasNextPage(1, pageSize.value, data.length, totalCount)
+    viewport.value?.scrollToIndex(0)
   } catch (error) {
     if (requestToken === reloadToken) {
       lastRequestedQueryKey = ''
+      loadFailed.value = true
       toast.error(`加载失败:${error}`, {
         timeout: 3000
       });
@@ -209,72 +232,81 @@ const selectCategory = (classification: string) => {
   const nextClassification = classification || ''
   const nextQueryKey = getQueryKey(nextClassification)
 
-  // Vuetify updates v-model:selected as part of the click event.  Comparing
-  // against the last requested key (instead of only the current ref) keeps a
-  // repeated click from starting another expensive request while still
-  // loading a newly selected category.
+  // A repeated click on the requested category should preserve its list and scroll.
   if (nextQueryKey === lastRequestedQueryKey) return
 
   if (keywordReloadTimer !== null) {
     window.clearTimeout(keywordReloadTimer)
     keywordReloadTimer = null
   }
-  // VList's `selected` model is an array even for a single-leaf list. Keep
-  // the model in the shape Vuetify expects; the computed helper above unwraps
-  // it for request parameters and comparisons.
   selectClassification.value = nextClassification ? [nextClassification] : []
   void reload()
 }
 
 const loadCounts = async () => {
-  if (tags.value.length === 0) {
-    countMap.value = {};
-    return;
+  const revision = countsRevision
+  if (rail_e.value || !tags.value.length || pendingCountsRevision === revision || loadedCountsRevision === revision) return
+  pendingCountsRevision = revision
+  try {
+    const counts = await fetchSchematicCategoryCounts([...tags.value])
+    if (revision !== countsRevision) return
+    countMap.value = new Map(Object.entries(counts))
+    loadedCountsRevision = revision
+  } catch (error) {
+    if (revision === countsRevision) console.error('加载分类数量失败:', error)
+  } finally {
+    if (pendingCountsRevision === revision) pendingCountsRevision = -1
   }
+}
 
-  const counts = await Promise.all(
-      tags.value.map(async (tag) => [tag, await fetchSchematicCount(tag)] as const)
-  )
-
-  countMap.value = Object.fromEntries(counts)
-};
+function invalidateCounts() {
+  countsRevision++
+  countMap.value = new Map()
+  void loadCounts()
+}
+watch(rail_e, collapsed => { if (!collapsed) void loadCounts() })
 
 const openCreateTagDialog = async () => {
   showCreateTagDialog.value = true;
 }
 
+async function saveTags(next: string[]) {
+  if (categoryBusy.value) return false
+  categoryBusy.value = true
+  try {
+    const value = next.join(',')
+    if (!await update_user_classification(value)) {
+      toast.error($t('desktop.categoryFailed'))
+      return false
+    }
+    tags.value = next
+    if (userData.value) userData.value.classification = value
+    invalidateCounts()
+    return true
+  } catch {
+    // The IPC wrapper has already shown the error. Keep the draft for retry.
+    return false
+  } finally { categoryBusy.value = false }
+}
+
 const createTag = async () => {
-  const name = newTagName.value.trim()
-  if (!name) return
+  const name = normalizedTag.value
+  if (!name || categoryBusy.value) return
 
   if (tags.value.includes(name)) {
-    toast.error(`分类「${name}」已存在！`, { timeout: 2000 })
+    toast.error($t('desktop.categoryExists', {name}), { timeout: 2000 })
     return
   }
 
-  tags.value.push(name)
-  const allTagsString = tags.value.join(',')
-  await update_user_classification(allTagsString)
-
+  if (!await saveTags([...tags.value, name])) return
   newTagName.value = ''
   showCreateTagDialog.value = false
-  await loadCounts()
 }
 
-interface LoadParams {
-  done: (status: 'ok' | 'error' | 'empty') => void
-}
-
-const schematic_load = async ({ done }: LoadParams) => {
-  loadState.value = done
-  if (!hasMore.value) {
-    done('empty')
-    return
-  }
-  if (isLoading.value) {
-    done('ok')
-    return
-  }
+const onScroll = async (event: Event) => {
+  const list = event.currentTarget as HTMLElement
+  if (list.scrollHeight - list.scrollTop - list.clientHeight > 350) return
+  if (!hasMore.value || isLoading.value || loadFailed.value || lastRequestedQueryKey !== getQueryKey()) return
 
   const requestToken = reloadToken
   const queryKey = getQueryKey()
@@ -288,18 +320,16 @@ const schematic_load = async ({ done }: LoadParams) => {
     });
 
     if (requestToken !== reloadToken || queryKey !== getQueryKey()) {
-      done('ok')
       return
     }
 
-    schematics.value = [...schematics.value, ...decorateSchematics(data)];
+    schematics.value = mergeRows(schematics.value, decorateSchematics(data))
     total.value = totalCount
     autoPage.value = page + 1;
-    hasMore.value = schematics.value.length < totalCount;
-    done('ok')
+    hasMore.value = hasNextPage(page, pageSize.value, data.length, totalCount)
   } catch (error) {
     console.error('加载失败:', error);
-    done('error')
+    if (requestToken === reloadToken) loadFailed.value = true
   } finally {
     if (requestToken === reloadToken) {
       isLoading.value = false;
@@ -336,15 +366,10 @@ const decorateSchematic = (bp: SchematicsData): DisplaySchematicsData => {
   display.displayVisibleTags = display.displayTags.slice(0, 8)
   display.displayExtraTagCount = Math.max(0, display.displayTags.length - 8)
   display.displayUpdatedAt = formatTime(bp.updated_at)
-  display.displayTypeLabel = schematicTypeList[
-      bp.schematic_type as keyof typeof schematicTypeList
-  ] ?? ''
-  display.displayImage = IMAGE_MAPPING[bp.schematic_type] ?? createImg
   return display
 }
 
-const decorateSchematics = (data: SchematicsData[]) => data.map(decorateSchematic)
-const displaySchematics = computed(() => schematics.value)
+const decorateSchematics = (data: SchematicsData[]) => mergeRows([], data.map(decorateSchematic))
 
 const handleDragStart = (event: DragEvent, tag: string) => {
   if (!event.dataTransfer) return
@@ -398,44 +423,37 @@ const handleDrop = async (event: DragEvent, bp: DisplaySchematicsData) => {
       bp.description
   );
 
-  bp.schematic_tags = currentTags.join(',')
-  bp.displayTags = currentTags
-  bp.displayVisibleTags = currentTags.slice(0, 8)
-  bp.displayExtraTagCount = Math.max(0, currentTags.length - 8)
+  schematics.value = schematics.value.map(item => item.id === bp.id
+      ? decorateSchematic({...item, schematic_tags: tagsString})
+      : item)
   isDraggingTag.value = false
-  countMap.value[tag] = (countMap.value[tag] ?? 0) + 1
+  invalidateCounts()
   toast.success(`已为蓝图「${bp.name}」添加标签「${tag}」`, { timeout: 3000 })
 }
 const confirmDeleteClassification = async () => {
-  try {
-    const classification = getCurrentClassification()
-    tags.value = tags.value.filter(t => t !== classification)
-
-    const allTagsString = tags.value.join(',')
-    await update_user_classification(allTagsString)
-
-    showDeleteDialog2.value = false
-    selectClassification.value = []
-    await syncClassificationState()
-    await reload()
-  } catch (error) {
-    console.error('删除失败:', error)
-  }
+  const classification = getCurrentClassification()
+  if (!classification || !await saveTags(tags.value.filter(t => t !== classification))) return
+  showDeleteDialog2.value = false
+  selectClassification.value = []
+  await reload()
 }
 
 const confirmDelete = async () => {
+  if (selectedBpId.value == null || deletingOne.value) return
+  deletingOne.value = true
   try {
     await delete_schematic(selectedBpId.value)
+    if (selectedBpId.value === schematic_id.value) clear_tools()
     selectedIds.value = selectedIds.value.filter(id => id !== selectedBpId.value)
     if (userData.value) {
       userData.value.schematics = Math.max((userData.value.schematics ?? 0) - 1, 0)
     }
     showDeleteDialog.value = false
-    await loadCounts()
+    invalidateCounts()
     await reload()
   } catch (error) {
     console.error('删除失败:', error)
-  }
+  } finally { deletingOne.value = false }
 }
 
 watch(
@@ -445,8 +463,9 @@ watch(
     () => {
       if (keywordReloadTimer !== null) {
         window.clearTimeout(keywordReloadTimer)
+        keywordReloadTimer = null
       }
-
+      if (getQueryKey() === lastRequestedQueryKey) return
       keywordReloadTimer = window.setTimeout(() => {
         keywordReloadTimer = null
         void reload()
@@ -455,8 +474,7 @@ watch(
     { flush: 'post' }
 )
 const syncClassificationState = async () => {
-  await fetchUserClassification();
-  const classification = userData.value?.classification
+  const classification = await fetchUserClassification() ?? userData.value?.classification
   if (typeof classification === 'string') {
     tags.value = classification
         ? classification.split(',').map(tag => tag.trim()).filter(tag => tag.length > 0)
@@ -465,30 +483,34 @@ const syncClassificationState = async () => {
     tags.value = [];
   }
 
-  await loadCounts();
+  invalidateCounts()
 }
 
 const fetchAllMatchingSchematics = async () => {
   const allSchematics: SchematicsData[] = []
+  const requestToken = reloadToken
+  const key = getQueryKey()
+  const params = requestParams()
   let page = 1
 
   while (true) {
-    const { data } = await fetchSchematics({
-      ...requestParams(),
+    const {data, total} = await fetchSchematics({
+      ...params,
       page,
       page_size: BULK_PAGE_SIZE,
     })
 
+    if (requestToken !== reloadToken || key !== getQueryKey()) return null
     allSchematics.push(...data)
 
-    if (data.length < BULK_PAGE_SIZE) {
+    if (!hasNextPage(page, BULK_PAGE_SIZE, data.length, total)) {
       break
     }
 
     page += 1
   }
 
-  return allSchematics
+  return mergeRows([], allSchematics)
 }
 
 // The page currently on screen: the last page pulled into the accumulated
@@ -519,12 +541,9 @@ const gotoPage = async (targetPage?: number) => {
     schematics.value = decorateSchematics(data)
     total.value = totalCount
     autoPage.value = target + 1
-    hasMore.value = target * pageSize.value < totalCount
-    if (!hasMore.value) loadState.value?.('empty');
-    else loadState.value?.('ok');
-
-    const list = document.querySelector('.mc-blueprint-list') as HTMLElement | null
-    if (list) list.scrollTop = 0
+    hasMore.value = hasNextPage(target, pageSize.value, data.length, totalCount)
+    loadFailed.value = false
+    viewport.value?.scrollToIndex(0)
   } catch (error) {
     toast.error(`加载失败:${error}`, { timeout: 3000 })
   } finally {
@@ -552,11 +571,8 @@ const sortSelection = computed({
 
 const typeOptions = computed(() => [
   { title: $t('localData.filter.allTypes'), value: -1 },
-  ...Object.entries(schematicTypeList).map(([value, title]) => ({ title, value: Number(value) })),
+  ...blueprintFormats.map(({id, title}) => ({ title: schematicTypeName(id, locale.value) ?? title, value: id })),
 ])
-
-const typeTitle = (value: number) =>
-    schematicTypeList[value as keyof typeof schematicTypeList] ?? String(value)
 
 const versionOptions = computed(() => [
   { title: $t('localData.filter.allVersions'), value: '' },
@@ -572,31 +588,41 @@ const loadGameVersions = async () => {
   }
 }
 
-watch(panelExpanded, expanded => {
-  if (expanded) void loadGameVersions()
-})
+watch(() => route.fullPath, () => {
+  if (route.name !== 'schematic' || route.query.source !== 'local') return
+  // Only a workspace search (including an explicit empty search) resets filters.
+  if (route.query.q == null && route.query.format == null) return
+  selectClassification.value = []
+  filters.value.keyword = typeof route.query.q === 'string' ? route.query.q : ''
+  filterType.value = blueprintFormats.find(item => item.source === route.query.format)?.id ?? -1
+  filterGameVersion.value = ''
+  if (lastRequestedQueryKey && lastRequestedQueryKey !== getQueryKey()) void reload()
+}, {immediate: true})
 
 watch([pageSize, sortBy, sortOrder, filterType, filterGameVersion], () => {
-  void reload()
+  if (getQueryKey() !== lastRequestedQueryKey) void reload()
 })
 
-onMounted(async () => {
-  await syncClassificationState();
-  await reload()
+function refreshLibrary() {
   lastHandledRefreshVersion.value = localSchematicsRefreshVersion.value
-});
-
-onActivated(async () => {
-  if (lastHandledRefreshVersion.value === localSchematicsRefreshVersion.value) {
-    return
-  }
-
-  await syncClassificationState()
-  await reload()
-  lastHandledRefreshVersion.value = localSchematicsRefreshVersion.value
+  void reload()
+  void syncClassificationState()
+  gameVersionOptions.value = []
+  void loadGameVersions()
+}
+let visible = false
+onMounted(() => { visible = true; refreshLibrary() })
+onDeactivated(() => { visible = false })
+watch([localSchematicsRefreshVersion, uploadStatus], () => {
+  if (visible && uploadStatus.value !== 'uploading' && lastHandledRefreshVersion.value !== localSchematicsRefreshVersion.value) refreshLibrary()
+})
+onActivated(() => {
+  visible = true
+  if (lastHandledRefreshVersion.value !== localSchematicsRefreshVersion.value) refreshLibrary()
 })
 
 onBeforeUnmount(() => {
+  countsRevision++
   if (keywordReloadTimer !== null) {
     window.clearTimeout(keywordReloadTimer)
     keywordReloadTimer = null
@@ -609,17 +635,16 @@ const selectAll = async () => {
     checks.value = true
     selectingAll.value = true
     const allSchematics = await fetchAllMatchingSchematics()
+    if (!allSchematics || !checks.value) return
     selectedIds.value = allSchematics.map(bp => bp.id)
   } catch (error) {
     toast.error(`全选失败:${error}`, { timeout: 3000 })
   } finally {
     selectingAll.value = false
-    keepActionMenuOpen()
   }
 }
 const clearAll = () => {
   selectedIds.value = []
-  keepActionMenuOpen()
 }
 
 const toggleMultiSelect = () => {
@@ -627,7 +652,6 @@ const toggleMultiSelect = () => {
   if (!checks.value) {
     selectedIds.value = []
   }
-  keepActionMenuOpen()
 }
 
 const batchExport = async () => {
@@ -643,6 +667,7 @@ const batchExport = async () => {
 
     if (selectedBps.length !== selectedIds.value.length) {
       const allSchematics = await fetchAllMatchingSchematics()
+      if (!allSchematics) return
       selectedBps = allSchematics.filter(b => selectedIdSet.has(b.id))
     }
 
@@ -654,22 +679,20 @@ const batchExport = async () => {
     await batchExportSchematics(selectedBps)
   } finally {
     exportingSelected.value = false
-    keepActionMenuOpen()
   }
 }
 
 const openBatchDeleteDialog = () => {
   if (selectedIds.value.length === 0) {
     toast.error("请至少选择一个蓝图！", { timeout: 2000 })
-    keepActionMenuOpen()
     return
   }
 
   showBatchDeleteDialog.value = true
-  keepActionMenuOpen()
 }
 
 const confirmBatchDelete = async () => {
+  if (deletingSelected.value) return
   const idsToDelete = Array.from(new Set(selectedIds.value))
   if (idsToDelete.length === 0) {
     showBatchDeleteDialog.value = false
@@ -678,16 +701,15 @@ const confirmBatchDelete = async () => {
 
   try {
     deletingSelected.value = true
-    for (const id of idsToDelete) {
-      await delete_schematic(id)
-    }
+    await deleteSchematics(idsToDelete)
+    if (schematic_id.value != null && idsToDelete.includes(schematic_id.value)) clear_tools()
 
     selectedIds.value = []
     if (userData.value) {
       userData.value.schematics = Math.max((userData.value.schematics ?? 0) - idsToDelete.length, 0)
     }
     showBatchDeleteDialog.value = false
-    await loadCounts()
+    invalidateCounts()
     await reload()
     toast.success($t('localData.deleteSuccess', { count: idsToDelete.length }), { timeout: 3000 })
   } catch (error) {
@@ -695,7 +717,6 @@ const confirmBatchDelete = async () => {
     toast.error($t('localData.deleteFailed', { error: String(error) }), { timeout: 3000 })
   } finally {
     deletingSelected.value = false
-    keepActionMenuOpen()
   }
 }
 
@@ -703,397 +724,151 @@ const confirmBatchDelete = async () => {
 
 <template>
   <div class="schematics-page">
-  <v-expansion-panels
-      rail
-      v-model="panelExpanded"
-  >
-    <v-expansion-panel>
-      <v-expansion-panel-title>
-        <div class="d-flex align-center gap-2" style="flex: 1">
-          <template v-if="!panelExpanded">
-            <div class="active-filters">
-              <v-chip
-                  v-if="filters.keyword"
-                  size="small"
-                  class="mr-2"
-              >
-                <v-icon start icon="mdi-magnify"></v-icon>
-                {{ filters.keyword }}
-              </v-chip>
-              <v-chip
-                  v-if="filterType > 0"
-                  size="small"
-                  class="mr-2"
-              >
-                <v-icon start icon="mdi-cube-outline"></v-icon>
-                {{ typeTitle(filterType) }}
-              </v-chip>
-              <v-chip
-                  v-if="filterGameVersion"
-                  size="small"
-                  class="mr-2"
-              >
-                <v-icon start icon="mdi-tag-outline"></v-icon>
-                {{ filterGameVersion }}
-              </v-chip>
-            </div>
-          </template>
-
-          <span v-if="!panelExpanded" class="text-grey">
-          {{$t('localData.clickToExpandFilter')}}
-        </span>
-        </div>
-      </v-expansion-panel-title>
-      <v-expansion-panel-text>
-        <v-container class="filter-container">
-          <v-row>
-            <v-col cols="12" md="4">
-        <v-text-field
-          v-model="filters.keyword"
-          :label="$t('localData.keywordFilter')"
-          :placeholder="$t('localData.inputBlueprintNameOrDesc')"
-          clearable
-          density="compact"
-          variant="outlined"
-          prepend-inner-icon="mdi-magnify"
-        ></v-text-field>
-            </v-col>
-            <v-col cols="6" md="3">
-              <v-select
-                  v-model="filterType"
-                  :items="typeOptions"
-                  item-title="title"
-                  item-value="value"
-                  :label="$t('localData.filter.type')"
-                  density="compact"
-                  variant="outlined"
-                  hide-details
-              ></v-select>
-            </v-col>
-            <v-col cols="6" md="3">
-              <v-select
-                  v-model="filterGameVersion"
-                  :items="versionOptions"
-                  item-title="title"
-                  item-value="value"
-                  :label="$t('localData.filter.gameVersion')"
-                  density="compact"
-                  variant="outlined"
-                  hide-details
-              ></v-select>
-            </v-col>
-
-          </v-row>
-        </v-container>
-      </v-expansion-panel-text>
-    </v-expansion-panel>
-  </v-expansion-panels>
-  <v-card style="flex: 1 1 0; min-height: 0; display: flex; flex-direction: column;">
-    <v-layout style="flex: 1; display: flex; overflow: hidden;">
-      <v-navigation-drawer
-          v-model:rail="rail_e"
-          permanent
-          floating
-          class="schematics-drawer"
-          style="z-index: 10;height: 100%;"
-          fixed
-          :elevation="3"
-          :rail-width="120"
-          :width="200"
-      >
-        <template #prepend>
+  <div class="library-filters">
+    <v-text-field v-model="filters.keyword" :placeholder="$t('localData.inputBlueprintNameOrDesc')"
+                  :aria-label="$t('desktop.localSearch')" clearable density="compact" variant="outlined"
+                  prepend-inner-icon="mdi-magnify" hide-details />
+    <v-select v-model="filterType" :items="typeOptions" :label="$t('localData.filter.type')" density="compact" variant="outlined" hide-details/>
+    <v-select v-model="filterGameVersion" :items="versionOptions" :label="$t('localData.filter.gameVersion')" density="compact" variant="outlined" hide-details/>
+    <v-select v-model="sortSelection" :items="sortOptions" :aria-label="$t('desktop.sortBy')" density="compact" variant="outlined" hide-details/>
+    <v-btn :color="checks ? 'primary' : undefined" prepend-icon="mdi-checkbox-multiple-marked-outline" variant="tonal" @click="toggleMultiSelect">
+      {{ checks ? $t('localData.exitMultiSelect') : $t('localData.multiSelect') }}
+    </v-btn>
+  </div>
+  <div v-if="checks" class="bulk-actions">
+    <strong>{{ selectedIds.length }} / {{ total }}</strong>
+    <v-btn size="small" variant="text" @click="selectAll" :loading="selectingAll" :disabled="isLoading">{{ $t('localData.selectAll') }}</v-btn>
+    <v-btn size="small" variant="text" @click="clearAll" :disabled="selectingAll">{{ $t('localData.clearAll') }}</v-btn>
+    <v-spacer/>
+    <v-btn size="small" prepend-icon="mdi-download" variant="tonal" @click="batchExport" :loading="exportingSelected" :disabled="!selectedIds.length || deletingSelected">{{ $t('localData.batchExport') }}</v-btn>
+    <v-btn size="small" prepend-icon="mdi-delete-outline" color="error" variant="tonal" @click="openBatchDeleteDialog" :loading="deletingSelected" :disabled="!selectedIds.length || exportingSelected || selectingAll">{{ $t('localData.batchDelete') }}</v-btn>
+  </div>
+  <div style="flex: 1 1 0; min-height: 0; display: flex; flex-direction: column;">
+    <div class="library-split" :class="{expanded: !rail_e}">
+      <aside class="schematics-drawer" :aria-label="$t('desktop.categories')">
           <div class="drawer-toggle">
+            <strong>{{ $t('desktop.categories') }}</strong>
             <v-btn
                 variant="text"
                 size="small"
                 :icon="rail_e ? 'mdi-chevron-right' : 'mdi-chevron-left'"
-                :title="rail_e ? '展开分类' : '收起分类'"
+                :title="$t(rail_e ? 'desktop.expandCategories' : 'desktop.collapseCategories')"
+                :aria-label="$t(rail_e ? 'desktop.expandCategories' : 'desktop.collapseCategories')" :aria-expanded="!rail_e"
                 @click.stop="rail_e = !rail_e"
             />
           </div>
-        </template>
         <v-list
             density="compact"
             nav
             class="nav-list"
-            style="padding-inline:0; flex: 1; overflow-y: auto;"
-            v-model:selected="selectClassification"
         >
           <v-list-item
+              ref="allCategoryOption"
               link
               value=""
+              :active="currentClassification === ''"
+              :aria-selected="currentClassification === ''"
               class="nav-item"
               :class="{ 'active-item': currentClassification === '' }"
               @click="selectCategory('')"
+              @keydown="moveCategoryFocus($event, '')"
           >
               <v-list-item-title
-                  class="font-medium mt-2"
+                  class="category-line"
               >
-                <v-icon size="20">mdi-cube-outline</v-icon>
+                <v-icon size="18">mdi-folder-multiple-outline</v-icon>
                 {{$t('localData.allBlueprints')}}
               </v-list-item-title>
             <template #append>
-              <v-badge v-if="!rail_e" color="info" :content="userData?.schematics ?? 0" inline></v-badge>
+              <span v-if="!rail_e" class="category-count">{{ userData?.schematics ?? '—' }}</span>
             </template>
           </v-list-item>
           <v-divider class="my-2"></v-divider>
 
-          <v-list-item
-              v-for="tag in tags"
-              :key="tag"
-              :value="tag"
-              link
-              class="nav-item"
-              :class="{ 'active-item': currentClassification === tag }"
-              @click="selectCategory(tag)"
-              draggable="true"
-              @dragstart="handleDragStart($event, tag)"
-          >
-            <v-list-item-title class="font-medium mt-2">
-              <v-icon size="20" class="cursor-grab" v-if="!rail_e">mdi-drag-vertical</v-icon>
-              <v-icon size="20">mdi-bookmark-box-multiple-outline</v-icon>
-              {{ tag }}
-            </v-list-item-title>
-            <template #append>
-              <v-badge v-if="!rail_e" color="info" :content="countMap[tag] ?? 0" inline></v-badge>
-              <v-btn
-                  v-if="currentClassification === tag"
-                  icon="mdi-close"
-                  variant="text"
-                  color="red"
-                  density="comfortable"
-                  @click.stop="showDeleteDialog2 = true"
-              />
-            </template>
-          </v-list-item>
-        </v-list>
-
-
-        <template v-slot:append>
-          <v-divider class="my-2"></v-divider>
-          <v-list density="compact" nav>
-            <v-list-item @click="openCreateTagDialog" class="mt-auto">
-              <v-list-item-title class="font-medium mt-2">
-                <v-icon size="20">mdi-plus-box-outline</v-icon>
-                {{$t('localData.createCategory')}}
-              </v-list-item-title>
-            </v-list-item>
-          </v-list>
-        </template>
-      </v-navigation-drawer>
-
-      <v-main>
-        <v-list
-            class="mc-blueprint-list"
-            :class="{ 'mc-blueprint-list--large': schematics.length > 40 }"
-        >
-          <v-infinite-scroll
-              :items="displaySchematics"
-              @load="schematic_load"
-              :has-more="hasMore"
-              item-height="80"
-          >
-            <v-list-item
-                v-for="bp in displaySchematics"
-                :key="bp.id"
-                v-memo="[bp, bp.id, bp.name, bp.description, bp.user, bp.game_version, bp.version, bp.sizes, bp.schematic_type, bp.schematic_tags, bp.displayTags, bp.displayVisibleTags, bp.displayExtraTagCount, selectedIdSet.has(bp.id), draggingOverId === bp.id, checks, isDraggingTag, selectLoading, locale]"
-                class="py-2 blueprint-item"
-                :class="{ 'drag-over': draggingOverId == bp.id, 'selected-item': selectedIdSet.has(bp.id), 'drag-ready': isDraggingTag }"
-                :title="bp.name"
-                @drop="handleDrop($event, bp)"
-                @dragover.prevent
-                @dragenter="handleDragEnter(bp)"
-                @dragleave="handleDragLeave(bp)"
-            >
-              <template v-slot:prepend>
-                <v-checkbox
-                    v-if="checks"
-                    v-model="selectedIds"
-                    :value="bp.id"
-                    density="compact"
-                    hide-details
-                ></v-checkbox>
-                <v-icon
-                    icon="mdi-cube-scan"
-                    size="60"
-                    class="app-logo"
-                />
-              </template>
-
-              <template #title >
-                <div class="d-flex align-center flex-wrap" @click="selectSchematic(bp.id)">
-                  <span v-if="bp.schematic_type == -1" class="text-h6 text-red-lighten-1">{{$t('localData.unparsed')}}</span>
-                  <span class="text-h6 text-blue-darken-4">{{ bp.name }}</span>
-                  <div class="ms-3 d-flex align-center ga-1">
-                    <v-chip
-                        variant="outlined"
-                        color="green-darken-2"
-                        size="small"
-                        class="me-2"
-                    >
-                      <v-icon start icon="mdi-account"></v-icon>
-                      {{ bp.user }}
-                    </v-chip>
-                    <v-chip
-                        color="orange-lighten-4"
-                        size="small"
-                        class="text-orange-darken-4"
-                    >
-                      <v-icon start icon="mdi-cube"></v-icon>
-                      {{ bp.game_version }}
-                    </v-chip>
-                    <v-chip
-                        color="deep-purple"
-                        variant="outlined"
-                        size="small"
-                        class="dimension-chip"
-                    >
-                      <div class="d-flex align-center">
-                        <v-icon icon="mdi-axis-arrow" class="mr-1"></v-icon>
-                        <div class="dimension-values">
-                        <span v-for="(dim, index) in bp.displayDimensions" :key="index">
-                          {{ dim }}
-                          <v-icon v-if="index < 2" icon="mdi-close" size="x-small" class="mx-1"></v-icon>
-                        </span>
-                        </div>
-                      </div>
-                    </v-chip>
-                    <v-chip
-                        color="blue"
-                        size="small"
-                    >
-                      <v-icon size="24" start icon="mdi-identifier"></v-icon>
-                      {{ bp.id }}
-                    </v-chip>
-                  </div>
-                </div>
-              </template>
-
-              <template #subtitle>
-                <div class="d-flex flex-column mt-1" @click="selectSchematic(bp.id)">
-                  <p class="text-caption mb-1">
-                    {{ bp.description }}
-                  </p>
-
-                  <div class="d-flex align-center flex-wrap gap-3">
-                    <div class="d-flex align-center">
-                      <img :src="bp.displayImage" style="height: 20px; width: 32px" :alt="bp.name">
-                      <span class="text-caption">{{ bp.displayTypeLabel }}</span>
-                    </div>
-
-                    <div class="d-flex align-center flex-wrap gap-3">
-                      <div class="d-flex align-center">
-                        <v-icon icon="mdi-tag" size="small" class="me-1"></v-icon>
-                        <span class="text-caption">
-                        v{{ bp.version }}
-                        <v-chip size="x-small" color="green" class="ms-1">{{$t('localData.currentVersion')}}</v-chip>
-                      </span>
-                      </div>
-                    </div>
-
-                    <div class="d-flex align-center">
-                      <v-icon icon="mdi-clock-outline" size="small" class="me-1"></v-icon>
-                      <span class="text-caption">{{ bp.displayUpdatedAt }}</span>
-                    </div>
-
-                    <!-- 标签展示 -->
-                    <div class="d-flex align-center flex-wrap mt-1" v-if="bp.displayTags.length > 0">
-                      <v-chip
-                          v-for="(tag, idx) in bp.displayVisibleTags"
-                          :key="`${tag}-${idx}`"
-                          color="info"
-                          size="x-small"
-                          class="ma-1"
-                          variant="outlined"
-                      >
-                        <v-icon start size="14">mdi-tag</v-icon>
-                        {{ tag }}
-                      </v-chip>
-
-                      <!-- 超出提示 -->
-                      <v-chip
-                          v-if="bp.displayExtraTagCount > 0"
-                          color="info"
-                          size="x-small"
-                          class="ma-1"
-                          variant="outlined"
-                      >
-                        +{{ bp.displayExtraTagCount }}
-                      </v-chip>
-                    </div>
-                  </div>
-                </div>
-              </template>
-
-              <template v-slot:append>
-                <div class="d-flex flex-column align-center ga-2">
+          <v-virtual-scroll ref="categoryViewport" class="category-viewport" :items="tags" :item-height="40">
+            <template #default="{ item: tag }">
+              <v-list-item
+                :key="tag"
+                :data-category="tag"
+                :value="tag"
+                :active="currentClassification === tag"
+                :aria-selected="currentClassification === tag"
+                link
+                class="nav-item category-option"
+                :class="{ 'active-item': currentClassification === tag }"
+                @click="selectCategory(tag)"
+                @keydown="moveCategoryFocus($event, tag)"
+                draggable="true"
+                @dragstart="handleDragStart($event, tag)"
+                @dragend="isDraggingTag = false; draggingOverId = null"
+              >
+                <v-list-item-title class="category-line" :title="tag">
+                  <v-icon size="17">{{ currentClassification === tag ? 'mdi-folder-open-outline' : 'mdi-folder-outline' }}</v-icon>
+                  <span class="ui-truncate">{{ tag }}</span>
+                </v-list-item-title>
+                <template #append>
+                  <span v-if="!rail_e" class="category-count">{{ countMap.get(tag) ?? '…' }}</span>
                   <v-btn
-                      variant="tonal"
-                      prepend-icon="mdi-download"
-                      size="small"
-                      color="info"
-                      @click="copySchematic(bp.id, bp.sub_type, bp.version, bp.schematic_type, bp.name)"
-                  >
-                    {{$t('localData.export')}}
-                  </v-btn>
-                  <div class="d-flex ga-1">
-                    <v-btn
-                        variant="text"
-                        color="grey-darken-1"
-                        icon="mdi-pencil"
-                        density="comfortable"
-                        @click="selectSchematic(bp.id)"
-                        :loading="selectLoading"
-                    ></v-btn>
-                    <v-btn
-                        variant="text"
-                        color="red-lighten-1"
-                        icon="mdi-delete"
-                        density="comfortable"
-                        @click="openDeleteDialog(bp)"
-                    ></v-btn>
-
-
-                  </div>
-                </div>
-              </template>
-            </v-list-item>
-            <template v-slot:load-more>
-              <div class="text-center py-4">
-                <v-progress-circular
-                    indeterminate
-                    color="info"
-                    size="24"
-                ></v-progress-circular>
-                <span class="ml-2 text-caption">{{$t('localData.loadingMore')}}</span>
-              </div>
+                      v-if="currentClassification === tag"
+                      icon="mdi-close"
+                      variant="text"
+                      :title="$t('localData.confirmDeleteCategory')" :aria-label="$t('localData.confirmDeleteCategory')"
+                      size="x-small" density="compact"
+                      @click.stop="showDeleteDialog2 = true"
+                  />
+                </template>
+              </v-list-item>
             </template>
-            <template v-slot:empty>
-              <div class="text-center py-4 text-grey">
-                <v-icon icon="mdi-check-circle" class="mr-2"></v-icon>
-                {{$t('localData.noMoreData')}}
-              </div>
-            </template>
-          </v-infinite-scroll>
+          </v-virtual-scroll>
         </v-list>
-      </v-main>
 
-    </v-layout>
+
+        <button type="button" class="category-add" @click="openCreateTagDialog">
+          <v-icon size="18">mdi-plus</v-icon>{{ $t('localData.createCategory') }}
+        </button>
+      </aside>
+      <section class="library-results">
+        <v-progress-linear v-if="isLoading" absolute indeterminate height="2" color="primary"/>
+        <v-virtual-scroll v-if="schematics.length" ref="viewport" class="mc-blueprint-list" :items="schematics" :item-height="70" @scroll.passive="onScroll">
+          <template #default="{ item: bp }">
+            <article :key="bp.id" class="blueprint-item" :data-blueprint-id="bp.id"
+                     :class="{'drag-over': draggingOverId === bp.id, 'selected-item': selectedIdSet.has(bp.id)}"
+                     @drop="handleDrop($event, bp)" @dragover.prevent @dragenter="handleDragEnter(bp)" @dragleave="handleDragLeave(bp)">
+              <v-checkbox-btn v-if="checks" v-model="selectedIds" :value="bp.id" :aria-label="bp.name" density="compact" />
+              <button type="button" class="blueprint-open" :title="bp.description || bp.name" @click="selectSchematic(bp.id)">
+                <FormatIcon :type="bp.schematic_type" :size="38"/>
+                <span class="bp-info">
+                  <span class="bp-heading"><strong class="ui-truncate" :title="bp.name">{{ bp.name }}</strong><span class="bp-id">#{{ bp.id }}</span>
+                    <span v-if="bp.displayVisibleTags.length" class="bp-tags ui-truncate" :title="bp.displayTags.join(' · ')">{{ bp.displayVisibleTags.map(tag => `#${tag}`).join('  ') }}<template v-if="bp.displayExtraTagCount"> +{{ bp.displayExtraTagCount }}</template></span>
+                  </span>
+                  <span class="bp-meta ui-truncate">
+                    {{ schematicTypeName(bp.schematic_type, locale) || $t('localData.unparsed') }} · v{{ bp.version }}
+                    <template v-if="bp.game_version"> · {{ bp.game_version }}</template>
+                    <template v-if="bp.sizes"> · {{ bp.displayDimensions.join(' × ') }}</template>
+                    <template v-if="bp.user"> · {{ bp.user }}</template>
+                  </span>
+                </span>
+                <time>{{ bp.displayUpdatedAt }}</time>
+              </button>
+              <div v-if="!checks" class="bp-actions">
+                <v-btn variant="text" icon="mdi-cube-scan" size="small" :title="$t('tools.tabs.threeD')" @click="openBlueprint(router, bp.id, 'threeD')"/>
+                <v-btn variant="text" icon="mdi-pencil-outline" size="small" :title="$t('tools.title')" @click="openBlueprint(router, bp.id, 'schematic')"/>
+                <v-btn variant="text" icon="mdi-tray-arrow-up" size="small" :title="$t('localData.export')" @click="copySchematic(bp.id, bp.sub_type, bp.version, bp.schematic_type, bp.name)"/>
+                <v-btn variant="text" icon="mdi-delete-outline" size="small" :title="$t('localData.confirmDelete')" @click="openDeleteDialog(bp)"/>
+              </div>
+            </article>
+          </template>
+        </v-virtual-scroll>
+        <div v-else-if="!isLoading && !loadFailed" class="empty-library"><v-icon icon="mdi-folder-search-outline" size="44"/>{{ $t(filters.keyword || filterType > 0 || currentClassification || filterGameVersion ? 'desktop.noResults' : 'desktop.emptyLibrary') }}</div>
+        <v-btn v-if="loadFailed" variant="tonal" class="ma-2" @click="reload">{{ $t('desktop.retry') }}</v-btn>
+      </section>
+    </div>
 
     <div class="list-toolbar">
       <span class="text-caption text-medium-emphasis">
         {{ $t('localData.toolbar.total', { count: total }) }}
       </span>
       <v-spacer />
-      <v-select
-          v-model="sortSelection"
-          :items="sortOptions"
-          density="compact"
-          variant="outlined"
-          hide-details
-          class="toolbar-select"
-      ></v-select>
-      <v-divider vertical inset class="mx-1 toolbar-divider" />
       <span class="text-caption text-medium-emphasis">{{ $t('localData.toolbar.perPage') }}</span>
       <v-select
           v-model="pageSize"
@@ -1139,200 +914,77 @@ const confirmBatchDelete = async () => {
       </v-btn>
     </div>
 
-  </v-card>
-  <v-dialog v-model="showCreateTagDialog" max-width="600" persistent>
-    <v-card
-        class="v-theme--custom"
-    >
-      <v-card-title>创建新分类</v-card-title>
-      <v-card-text>
-        <v-text-field
-            v-model="newTagName"
-            label="标签名称"
-            clearable
-        ></v-text-field>
-      </v-card-text>
-      <v-card-actions>
-        <v-spacer></v-spacer>
-        <v-btn
-            text
-            @click="showCreateTagDialog = false"
-        >取消</v-btn>
-        <v-btn color="info"
-               @click="createTag"
-        >创建</v-btn>
-      </v-card-actions>
-    </v-card>
-  </v-dialog>
-  <v-dialog v-model="showDeleteDialog" max-width="600" persistent>
-    <v-card
-        class="v-theme--custom"
-    >
-      <v-card-title class="headline">
-        <v-icon color="error" class="mr-2">mdi-alert-circle</v-icon>
-        确认删除
-      </v-card-title>
-
-      <v-card-text>
-        确定要永久删除蓝图 <strong>{{ selectedBpName }}</strong> (ID: {{ selectedBpId }}) 吗？此操作不可恢复！
-      </v-card-text>
-
-      <v-card-actions>
-        <v-spacer></v-spacer>
-        <v-btn
-            color="grey-darken-1"
-            @click="showDeleteDialog = false"
-        >
-          取消
-        </v-btn>
-        <v-btn
-            color="error"
-            @click="confirmDelete"
-        >
-          确认删除
-        </v-btn>
-      </v-card-actions>
-    </v-card>
-  </v-dialog>
-  <v-dialog v-model="showDeleteDialog2" max-width="600" persistent>
-    <v-card
-        class="v-theme--custom"
-    >
-      <v-card-title class="headline">
-        <v-icon color="error" class="mr-2">mdi-alert-circle</v-icon>
-        确认删除
-      </v-card-title>
-
-      <v-card-text>
-        确定要删除分类 <strong>{{ currentClassification }}</strong> 吗？此操作不可恢复！
-      </v-card-text>
-
-      <v-card-actions>
-        <v-spacer></v-spacer>
-        <v-btn
-            color="grey-darken-1"
-            @click="showDeleteDialog2 = false"
-        >
-          取消
-        </v-btn>
-        <v-btn
-            color="error"
-            @click="confirmDeleteClassification"
-        >
-          确认删除
-        </v-btn>
-      </v-card-actions>
-    </v-card>
-  </v-dialog>
-  <v-dialog v-model="showBatchDeleteDialog" max-width="600" persistent>
-    <v-card
-        class="v-theme--custom"
-    >
-      <v-card-title class="headline">
-        <v-icon color="error" class="mr-2">mdi-alert-circle</v-icon>
-        {{ $t('localData.confirmDelete') }}
-      </v-card-title>
-
-      <v-card-text>
-        {{ $t('localData.confirmBatchDeleteBlueprints', { count: selectedIds.length }) }}
-        {{ $t('localData.thisActionCannotBeUndone') }}
-      </v-card-text>
-
-      <v-card-actions>
-        <v-spacer></v-spacer>
-        <v-btn
-            color="grey-darken-1"
-            :disabled="deletingSelected"
-            @click="showBatchDeleteDialog = false"
-        >
-          {{ $t('localData.cancel') }}
-        </v-btn>
-        <v-btn
-            color="error"
-            :loading="deletingSelected"
-            @click="confirmBatchDelete"
-        >
-          {{ $t('localData.batchDelete') }}
-        </v-btn>
-      </v-card-actions>
-    </v-card>
-  </v-dialog>
-  <div class="local-action-menu" @click.stop>
-    <transition name="local-action-panel">
-      <div v-if="open" class="local-action-panel">
-        <v-btn
-            prepend-icon="mdi-filter-multiple-outline"
-            size="small"
-            :color="checks? 'error' : 'success'"
-            @click.stop="toggleMultiSelect"
-        >
-          {{ checks ? $t('localData.exitMultiSelect') : $t('localData.multiSelect') }}
-        </v-btn>
-
-        <v-btn
-            prepend-icon="mdi-download"
-            size="small"
-            color="success"
-            @click.stop="batchExport"
-            :loading="exportingSelected"
-            :disabled="selectedIds.length === 0"
-        >
-          {{ $t('localData.batchExport') }}
-        </v-btn>
-
-        <v-btn
-            prepend-icon="mdi-delete-sweep"
-            size="small"
-            color="error"
-            @click.stop="openBatchDeleteDialog"
-            :loading="deletingSelected"
-            :disabled="selectedIds.length === 0"
-        >
-          {{ $t('localData.batchDelete') }}
-        </v-btn>
-
-        <v-btn
-            prepend-icon="mdi-check-all"
-            size="small"
-            color="success"
-            @click.stop="selectAll"
-            :loading="selectingAll"
-        >
-          {{ $t('localData.selectAll') }}
-        </v-btn>
-
-        <v-btn
-            prepend-icon="mdi-close-circle-multiple-outline"
-            size="small"
-            color="error"
-            @click.stop="clearAll"
-        >
-          {{ $t('localData.clearAll') }}
-        </v-btn>
-      </div>
-    </transition>
-
-    <v-btn
-        key="fixed"
-        class="local-action-toggle"
-        size="large"
-        :color="open ? 'info' : 'success'"
-        icon
-        elevation="8"
-        @click.stop="open = !open"
-    >
-      <v-icon>{{ open ? 'mdi-close' : 'mdi-folder-multiple-plus-outline' }}</v-icon>
-    </v-btn>
   </div>
-
-  <ScrollRail target=".mc-blueprint-list" position="right" offset="0px" />
+  <v-dialog v-model="showCreateTagDialog" max-width="440" :persistent="categoryBusy">
+    <v-card>
+      <v-card-title>{{ $t('localData.createNewCategory') }}</v-card-title>
+      <v-card-text class="pt-3 pb-2">
+        <v-text-field v-model="newTagName" :label="$t('localData.tagName')" :disabled="categoryBusy" clearable hide-details autofocus
+                      @keydown.enter="!$event.isComposing && createTag()" />
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer/>
+        <v-btn :disabled="categoryBusy" @click="showCreateTagDialog = false">{{ $t('localData.cancel') }}</v-btn>
+        <v-btn color="primary" variant="flat" :loading="categoryBusy" :disabled="!normalizedTag" @click="createTag">{{ $t('localData.create') }}</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+  <v-dialog v-model="showDeleteDialog" max-width="470" :persistent="deletingOne">
+    <v-card>
+      <v-card-title>{{ $t('localData.confirmDelete') }}</v-card-title>
+      <v-card-text class="delete-content">
+        {{ $t('localData.confirmDeleteBlueprint') }} <strong>{{ selectedBpName }}</strong> (#{{ selectedBpId }})
+        <p>{{ $t('localData.thisActionCannotBeUndone') }}</p>
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer/>
+        <v-btn :disabled="deletingOne" @click="showDeleteDialog = false">{{ $t('localData.cancel') }}</v-btn>
+        <v-btn variant="flat" color="error" :loading="deletingOne" @click="confirmDelete">{{ $t('localData.confirmDelete') }}</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+  <v-dialog v-model="showDeleteDialog2" max-width="470" :persistent="categoryBusy">
+    <v-card>
+      <v-card-title>{{ $t('localData.confirmDelete') }}</v-card-title>
+      <v-card-text class="delete-content">
+        {{ $t('localData.confirmDeleteCategory') }} <strong>{{ currentClassification }}</strong>
+        <p>{{ $t('localData.thisActionCannotBeUndone') }}</p>
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer/>
+        <v-btn :disabled="categoryBusy" @click="showDeleteDialog2 = false">{{ $t('localData.cancel') }}</v-btn>
+        <v-btn variant="flat" color="error" :loading="categoryBusy" @click="confirmDeleteClassification">{{ $t('localData.confirmDelete') }}</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+  <v-dialog v-model="showBatchDeleteDialog" max-width="470" :persistent="deletingSelected">
+    <v-card>
+      <v-card-title>{{ $t('localData.confirmDelete') }}</v-card-title>
+      <v-card-text class="delete-content">
+        {{ $t('localData.confirmBatchDeleteBlueprints', { count: selectedIds.length }) }}
+        <p>{{ $t('localData.thisActionCannotBeUndone') }}</p>
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer/>
+        <v-btn :disabled="deletingSelected" @click="showBatchDeleteDialog = false">{{ $t('localData.cancel') }}</v-btn>
+        <v-btn color="error" variant="flat" :loading="deletingSelected" @click="confirmBatchDelete">{{ $t('localData.batchDelete') }}</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
   </div>
 </template>
 
 <style scoped>
-/* Definite-height column: the filter panel takes its natural size and the
-   blueprint card fills the rest, so expanding the filter compresses the list
-   instead of clipping it against the fixed full-screen page. */
+.delete-content { overflow-wrap: anywhere; }
+.delete-content p { color: var(--ui-muted); margin-top: 8px; }
+.library-filters, .bulk-actions {
+  display: grid; align-items: center; gap: 12px;
+  padding: 15px var(--ui-gap) 13px; border-bottom: 1px solid var(--ui-line);
+  grid-template-columns: minmax(176px, 1fr) repeat(3, clamp(132px, 14vw, 214px)) auto;
+}
+.library-filters > * { min-width: 0; }
+.bulk-actions { display: flex; flex-wrap: wrap; padding-block: 8px; background: var(--ui-soft); }
+.empty-library { display: grid; place-content: center; justify-items: center; height: 100%; color: var(--ui-muted); gap: 10px; }
 .schematics-page {
   height: 100%;
   display: flex;
@@ -1344,9 +996,9 @@ const confirmBatchDelete = async () => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 96px 6px 12px; /* right side clears the floating batch FAB */
-  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  background: rgba(var(--v-theme-surface-container), calc(var(--surface-alpha-raised, 1) * 0.45));
+  padding: 7px var(--ui-gap);
+  border-top: 1px solid var(--ui-line);
+  color: var(--ui-muted);
 }
 
 .page-indicator {
@@ -1369,9 +1021,10 @@ const confirmBatchDelete = async () => {
   max-width: 86px;
 }
 
-.toolbar-jump {
-  max-width: 88px;
-}
+.toolbar-jump { max-width: 84px; }
+.list-toolbar :deep(.v-field) { --v-input-control-height: 34px; --v-field-padding-top: 0px; --v-field-padding-bottom: 0px; }
+.list-toolbar :deep(.v-field__input) { min-height: 34px; padding-block: 4px; }
+.list-toolbar .text-caption { font-size: .84rem !important; letter-spacing: normal !important; }
 
 .mc-blueprint-list {
   --v-list-item-padding: 12px;
@@ -1381,59 +1034,54 @@ const confirmBatchDelete = async () => {
   contain: layout paint;
   overscroll-behavior: contain;
 }
-.mc-blueprint-list--large .blueprint-item {
-  content-visibility: auto;
-  contain-intrinsic-size: 112px;
+.library-split {
+  display: grid; flex: 1; min-height: 0;
+  grid-template-columns: clamp(156px, 13vw, 184px) minmax(0, 1fr);
+  transition: grid-template-columns var(--motion-page) var(--ease-standard);
+  overflow: hidden;
 }
-.schematics-drawer {
-  isolation: isolate;
-}
-.drawer-toggle {
-  display: flex;
-  min-height: 36px;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 2px 8px 0;
-}
-.nav-list {
-  padding: 0 8px;
-}
-
-.nav-item {
-  min-height: 56px;
-  margin: 4px 0;
-  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
-}
-
-.nav-item[draggable="true"] {
-  cursor: grab;
-}
-.nav-item[draggable="true"]:active {
-  cursor: grabbing;
-}
-
-
-
-.nav-item.active-item {
-  background: rgba(var(--v-theme-primary), 0.08);
-  position: relative;
-}
-
-.nav-item.active-item::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  height: 24px;
-  width: 3px;
-  background: rgb(var(--v-theme-primary));
-  border-radius: 0 2px 2px 0;
-}
+.library-split.expanded { grid-template-columns: clamp(210px, 19vw, 284px) minmax(0, 1fr); }
+.schematics-drawer, .library-results { position: relative; min-height: 0; min-width: 0; }
+.schematics-drawer { display: flex; flex-direction: column; border-inline-end: 1px solid var(--ui-line); background: var(--ui-canvas); }
+.drawer-toggle, .category-add { display: flex; align-items: center; font-size: .875rem; color: var(--ui-muted); }
+.drawer-toggle { min-height: 46px; justify-content: space-between; padding: 4px 9px 0 20px; }
+.category-add { padding: 11px; justify-content: center; gap: 7px; border-top: 1px solid var(--ui-line); }
+.category-add:hover { color: var(--ui-accent); background: var(--ui-soft); }
+.schematics-drawer .nav-list { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; padding: 0 8px; background: transparent !important; }
+.nav-list > .nav-item, .nav-list > .v-divider { flex: none; }
+.category-viewport { flex: 1 1 0; min-height: 0; overscroll-behavior: contain; }
+.nav-list .nav-item { height: 40px; min-height: 40px; margin: 0; border-radius: 8px; padding-inline: 11px; }
+.nav-item[draggable="true"] { cursor: grab; }
+.nav-item[draggable="true"]:active { cursor: grabbing; }
+.nav-item.active-item { color: var(--ui-accent); background: var(--ui-tint); }
+.category-count { font-size: .81rem; color: var(--ui-muted); margin-inline: 6px 2px; font-variant-numeric: tabular-nums; animation: reveal-count var(--motion-page) var(--ease-standard); }
+@keyframes reveal-count { from { opacity: 0; transform: translateX(-5px); } }
+.category-line { display: flex; align-items: center; gap: 8px; font-size: .88rem !important; font-weight: 500; }
+.category-line .v-icon { flex: none; opacity: .85; }
 .blueprint-item {
-  border-radius: 8px;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  height: 70px;
+  padding: 0 var(--ui-stack) 0 var(--ui-gap);
+  border-bottom: 1px solid var(--ui-rule);
   transition: background-color var(--motion-fast) var(--ease-standard);
 }
+.blueprint-item:hover { background: var(--ui-soft); }
+.blueprint-open, .bp-actions, .bp-heading { display: flex; align-items: center; gap: 10px; }
+.blueprint-open { flex: 1; min-width: 0; gap: 14px; text-align: start; padding: 10px 0; }
+.bp-info { display: grid; min-width: 0; gap: 4px; grid-template-columns: minmax(0,1fr); flex: 1; }
+.bp-heading, .bp-heading strong { min-width: 0; font-weight: 580; }
+.bp-tags { max-width: 40%; padding-inline: 6px; border-radius: 5px; background: var(--ui-tint); }
+.bp-id, .bp-meta, .bp-tags, time { font-size: .84rem; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+.bp-tags, .blueprint-open:hover strong { color: var(--ui-accent); }
+time { margin-left: auto; white-space: nowrap; }
+.bp-actions { gap: 2px; color: var(--ui-muted); }
+.bp-actions .v-btn { border-radius: 8px; width: 32px; height: 32px; }
+.bp-actions .v-btn :deep(.v-icon) { font-size: 18px; }
+.bp-actions .v-btn:hover { color: var(--ui-accent); }
+.bp-actions .v-btn:last-child:hover { color: rgb(var(--v-theme-error)); }
+.blueprint-item :deep(.v-selection-control) { flex: none; }
 .blueprint-item.drag-over {
   /* outline instead of border: same highlight without shifting item layout */
   outline: 2px dashed rgb(var(--v-theme-primary));
@@ -1453,55 +1101,20 @@ const confirmBatchDelete = async () => {
 .cursor-grab:active {
   cursor: grabbing;
 }
-.blueprint-item.drag-ready {
-  transition: background-color var(--motion-fast) var(--ease-standard);
+@media (max-width: 1100px) { time { display: none; } }
+@media (max-width: 940px) {
+  .library-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 10px; }
+  .library-filters > :first-child { grid-column: 1 / span 2; }
+  .library-filters > :last-child { grid-area: 1 / 3; }
+  .list-toolbar { gap: 3px; }
+  .blueprint-item { padding-inline: 8px; }
 }
-.blueprint-item.drag-ready:hover {
-  background: rgba(var(--v-theme-primary), 0.05);
-}
-
-.local-action-menu {
-  position: fixed;
-  right: 24px;
-  bottom: 24px;
-  z-index: 1800;
-  display: flex;
-  align-items: flex-end;
-  gap: 12px;
-  pointer-events: none;
-}
-
-.local-action-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-width: calc(100vw - 104px);
-  padding: 10px;
-  border-radius: 8px;
-  background: rgb(var(--v-theme-surface));
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
-  pointer-events: auto;
-}
-
-.local-action-panel :deep(.v-btn) {
-  justify-content: flex-start;
-  min-width: 156px;
-}
-
-.local-action-toggle {
-  flex: 0 0 auto;
-  pointer-events: auto;
-}
-
-.local-action-panel-enter-active,
-.local-action-panel-leave-active {
-  transition: opacity 0.16s ease, transform 0.16s ease;
-}
-
-.local-action-panel-enter-from,
-.local-action-panel-leave-to {
-  opacity: 0;
-  transform: translateX(12px) scale(0.98);
+@media (max-width: 740px) {
+  .list-toolbar { flex-wrap: wrap; }
+  .list-toolbar :is(.toolbar-jump, .toolbar-divider), .list-toolbar > :last-child { display: none; }
+  .blueprint-item { display: grid; gap: 0; }
+  .blueprint-open { gap: 6px; }
+  .bp-actions { justify-content: flex-end; }
 }
 
 </style>

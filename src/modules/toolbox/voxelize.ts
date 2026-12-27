@@ -2,7 +2,9 @@
 import { adjustColor, byte, createMatcher } from './color'
 import { MAX_MODEL_TRIANGLES, summarizeStructure, validateVolume, type GeneratedStructure, type ModelTriangles, type Progress, type RGB, type ToolBlock, type VoxelSettings } from './types'
 
-/** McSTools-style barycentric surface sampling, bounded and executed in a worker. */
+import { createTriangleGrid } from './triangle-grid'
+
+/** Bounded triangle/voxel intersections, executed in a worker. */
 export function voxelizeModel(model: ModelTriangles, settings: VoxelSettings, palette: readonly ToolBlock[], progress: Progress = () => {}): GeneratedStructure {
   const { positions, colors } = model
   if (!positions.length || positions.length % 9 || positions.length / 9 > MAX_MODEL_TRIANGLES || colors.length !== positions.length) throw new Error('模型三角面数量超出限制或数据不完整。')
@@ -36,51 +38,42 @@ export function voxelizeModel(model: ModelTriangles, settings: VoxelSettings, pa
   const size = extent.map(n => Math.max(1, Math.min(settings.resolution, Math.round(n * scale) + 1))) as [number, number, number]
   const volume = validateVolume(size)
   for (let i = 0; i < rotated.length; i++) rotated[i] = (rotated[i]! - min[i % 3]!) * scale
-  const stepCounts = new Uint16Array(rotated.length / 9)
   let work = 0
-  for (let t=0;t<rotated.length;t+=9) {
-    const distance=(a:number,b:number)=>Math.hypot(rotated[t+a]-rotated[t+b],rotated[t+a+1]-rotated[t+b+1],rotated[t+a+2]-rotated[t+b+2])
-    const steps=Math.max(1,Math.ceil(Math.max(distance(0,3),distance(3,6),distance(6,0))*2))
-    work+=(steps+1)*(steps+2)/2
-    if (work > 40_000_000) throw new Error('模型采样量过大，请降低分辨率或简化模型。')
-    stepCounts[t/9]=steps
-  }
-  // Fixed-block mode has no texture/color work and needs no RGB accumulation arrays.
-  const sums = settings.useColors ? [new Float32Array(volume), new Float32Array(volume), new Float32Array(volume)] : []
-  const hits = new Uint32Array(volume)
+  const edge = (a: number, b: number) => Math.hypot(rotated[a] - rotated[b],
+    rotated[a + 1] - rotated[b + 1], rotated[a + 2] - rotated[b + 2])
   for (let t = 0; t < rotated.length; t += 9) {
-    const a = [rotated[t]!, rotated[t + 1]!, rotated[t + 2]!]
-    const b = [rotated[t + 3]!, rotated[t + 4]!, rotated[t + 5]!]
-    const c = [rotated[t + 6]!, rotated[t + 7]!, rotated[t + 8]!]
-    const steps = stepCounts[t / 9]!
-    for (let u = 0; u <= steps; u++) for (let v = 0; v <= steps - u; v++) {
-      const wa = u / steps, wb = v / steps, wc = 1 - wa - wb
-      const x = Math.max(0,Math.min(size[0]-1,Math.round(a[0]*wa+b[0]*wb+c[0]*wc)))
-      const y = Math.max(0,Math.min(size[1]-1,Math.round(a[1]*wa+b[1]*wb+c[1]*wc)))
-      const z = Math.max(0,Math.min(size[2]-1,Math.round(a[2]*wa+b[2]*wb+c[2]*wc)))
-      const key = (y * size[2] + z) * size[0] + x
-      hits[key]!++
-      if (!settings.useColors) continue
-      const texture = model.textures?.[model.textureIndices?.[t / 9] ?? -1]
-      let sampled: RGB | undefined
-      if (texture && model.uvs) {
-        const ti = t / 3 * 2, uv = model.uvs
-        const wrap = (n: number, mode: number) => mode === 1000 ? n - Math.floor(n) : mode === 1002 ? 1 - Math.abs(((n % 2 + 2) % 2) - 1) : Math.max(0, Math.min(1, n))
-        const u = wrap(uv[ti]! * wa + uv[ti + 2]! * wb + uv[ti + 4]! * wc, texture.wrapS)
-        const v = wrap(uv[ti + 1]! * wa + uv[ti + 3]! * wb + uv[ti + 5]! * wc, texture.wrapT)
-        const ix = Math.min(texture.width - 1, Math.floor(u * texture.width))
-        const iy = Math.min(texture.height - 1, Math.floor((texture.flipY ? 1 - v : v) * texture.height))
-        const pixel = (iy * texture.width + ix) * 4
-        sampled = [texture.rgba[pixel]!, texture.rgba[pixel + 1]!, texture.rgba[pixel + 2]!]
-      }
-      const linear = (n: number) => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4
-      const srgb = (n: number) => n <= 0.0031308 ? n * 12.92 : 1.055 * n ** (1 / 2.4) - 0.055
-      for (let ch = 0; ch < 3; ch++) {
-        let color = colors[t + ch]! * wa + colors[t + 3 + ch]! * wb + colors[t + 6 + ch]! * wc
-        if (sampled) color = srgb(linear(color / 255) * linear(sampled[ch]! / 255)) * 255
-        sums[ch]![key]! += color
-      }
+    const steps = Math.max(1, Math.ceil(Math.max(edge(t,t + 3), edge(t + 3,t + 6), edge(t + 6,t)) * 2))
+    work += (steps + 1) * (steps + 2) / 2
+    if (work > 40_000_000) throw new Error('模型采样量过大，请降低分辨率或简化模型。')
+  }
+  // Fixed mode needs only occupancy, not per-channel sums or sample counts.
+  const sums = settings.useColors ? [new Float32Array(volume), new Float32Array(volume), new Float32Array(volume)] : []
+  const hits = settings.useColors ? new Uint32Array(volume) : new Uint8Array(volume)
+  const wrap = (n: number, mode: number) => mode === 1000 ? n - Math.floor(n)
+    : mode === 1002 ? 1 - Math.abs(((n % 2 + 2) % 2) - 1) : Math.max(0, Math.min(1, n))
+  const linear = (n: number) => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4
+  const srgb = (n: number) => n <= 0.0031308 ? n * 12.92 : 1.055 * n ** (1 / 2.4) - 0.055
+  const rasterize = createTriangleGrid(size, settings.useColors, (t, key, wa, wb, wc) => {
+    if (!settings.useColors) { hits[key] = 1; return }
+    hits[key]!++
+    const texture = model.textures?.[model.textureIndices?.[t / 9] ?? -1]
+    let pixel = -1
+    if (texture && model.uvs) {
+      const ti = t / 3 * 2, uv = model.uvs
+      const u = wrap(uv[ti]! * wa + uv[ti + 2]! * wb + uv[ti + 4]! * wc, texture.wrapS)
+      const v = wrap(uv[ti + 1]! * wa + uv[ti + 3]! * wb + uv[ti + 5]! * wc, texture.wrapT)
+      const ix = Math.min(texture.width - 1, Math.floor(u * texture.width))
+      const iy = Math.min(texture.height - 1, Math.floor((texture.flipY ? 1 - v : v) * texture.height))
+      pixel = (iy * texture.width + ix) * 4
     }
+    for (let ch = 0; ch < 3; ch++) {
+      let color = colors[t + ch]! * wa + colors[t + 3 + ch]! * wb + colors[t + 6 + ch]! * wc
+      if (pixel >= 0) color = srgb(linear(color / 255) * linear(texture!.rgba[pixel + ch]! / 255)) * 255
+      sums[ch]![key]! += color
+    }
+  })
+  for (let t = 0; t < rotated.length; t += 9) {
+    rasterize(rotated, t)
     if (t % 9000 === 0) progress(Math.round(t / rotated.length * 75))
   }
   const entries = [...palette].sort((a, b) => a.id.localeCompare(b.id, 'en'))
@@ -93,8 +86,10 @@ export function voxelizeModel(model: ModelTriangles, settings: VoxelSettings, pa
   }
   const blocks = new Uint16Array(volume)
   for (let i = 0; i < volume; i++) if (hits[i]) {
-    const color = sums.map(channel => byte(channel[i]! / hits[i]!)) as unknown as RGB
-    blocks[i] = (match ? match(adjustColor(color, settings)) : fixed) + 1
+    if (!match) { blocks[i] = fixed + 1; continue }
+    const n = hits[i]!
+    const color: RGB = [byte(sums[0][i] / n), byte(sums[1][i] / n), byte(sums[2][i] / n)]
+    blocks[i] = match(adjustColor(color, settings)) + 1
   }
   progress(85)
   if (settings.solid && size.every(n => n > 2)) {

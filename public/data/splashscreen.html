@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>McSTools</title>
+  <style>
+    :root { color-scheme: light dark; --accent: #147453; --paper: #f6faf8; --ink: #192624; --line: #d7e6e0; }
+    @media (prefers-color-scheme: dark) {
+      :root { --accent: #72d8b2; --paper: #19221f; --ink: #e9efed; --line: #32433e; }
+    }
+    body {
+      margin: 0; height: 100vh; display: grid; place-content: center; gap: 18px;
+      background: var(--paper); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line);
+      font: 650 23px/1 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+      user-select: none;
+    }
+    header { display: flex; gap: 11px; align-items: center; letter-spacing: -.035em; }
+    svg { width: 34px; color: var(--accent); }
+    .track { height: 3px; border-radius: 4px; background: var(--line); overflow: hidden; }
+    .track::after {
+      content: ''; display: block; height: 100%; width: 45%; background: var(--accent);
+      border-radius: inherit; animation: load 1.2s ease-in-out infinite alternate;
+    }
+    @keyframes load { from { transform: translateX(0); } to { transform: translateX(122%); } }
+    @media (prefers-reduced-motion: reduce) { .track::after { animation: none; width: 100%; } }
+  </style>
+</head>
+<body>
+  <header>
+    <svg viewBox="0 0 36 38" fill="currentColor" aria-hidden="true">
+      <path opacity=".76" d="m18 1 15.6 8.6-7.3 4.1L18 9l-8.3 4.7-7.3-4.1Z"/>
+      <path opacity=".9" d="m18 11.6 6.2 3.5-6.2 3.6-6.2-3.6Z"/>
+      <path d="M1.5 11.8 8.6 16v8.7l8.2 4.6V37L1.5 28.4Zm9.2 5.4 6.1 3.6v6.1l-6.1-3.5Z"/>
+      <path opacity=".86" d="M34.5 11.8 27.4 16v8.7l-8.2 4.6V37l15.3-8.6Zm-9.2 5.4-6.1 3.6v6.1l6.1-3.5Z"/>
+    </svg>
+    McSTools
+  </header>
+  <div class="track" role="progressbar" aria-label="Loading"></div>
+</body>
+</html>

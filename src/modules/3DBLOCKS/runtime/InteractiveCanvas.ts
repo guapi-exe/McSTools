@@ -1,4 +1,6 @@
 import {mat4} from 'gl-matrix'
+import {VIEW_FOV} from './viewPresets'
+
 export interface CameraState {
     xRotation: number
     yRotation: number
@@ -20,6 +22,7 @@ export class InteractiveCanvas {
     private onBlockClick?: (rayData: RayData) => void
     private onEditPointer?: (phase: 'start' | 'move' | 'end', rayData: RayData | null) => boolean
     private keysPressed: Set<string> = new Set()
+    private orbitControls = true
     private isAnimating = false
     private disposed = false
     private framePending = false
@@ -28,7 +31,6 @@ export class InteractiveCanvas {
     private hoverPausedUntil = 0
     private readonly events = new AbortController()
     private lastAnimationTime = 0
-    private middleDrag: { startX: number, startY: number, startCamera: [number, number, number] } | null = null
     private resizeObserver: ResizeObserver | null = null
 
     constructor(
@@ -38,7 +40,6 @@ export class InteractiveCanvas {
         private center?: [number, number, number],
 
     ) {
-        const instance = this
         this.canvas = canvas
         this.xRotation = camera.xRotation
         this.yRotation = camera.yRotation
@@ -47,85 +48,92 @@ export class InteractiveCanvas {
         this.cameraPosition = camera.position
             ? [...camera.position]
             : this.getOrbitCameraPosition(this.center, this.viewDist, this.xRotation, this.yRotation)
-        let dragPos: null | [number, number] = null
-        let clickStart: null | [number, number] = null
-        let hasDragged = false
-        let editingDrag = false
-        
-        canvas.addEventListener('mousedown', evt => {
+        type Point = [number, number]
+        const pointers = new Map<number, Point>()
+        let anchor: Point | null = null
+        let clickStart: Point | null = null
+        let editing = false
+        let dragged = false
+        let pan = false
+
+        const endGesture = () => {
+            if (editing) this.onEditPointer?.('end', null)
+            editing = false
+            clickStart = anchor = null
+            pointers.clear()
+        }
+        canvas.addEventListener('pointerdown', event => {
+            if (event.button > 2) return
             this.pauseHover()
-            if (evt.button === 0) {
-                clickStart = [evt.clientX, evt.clientY]
-                hasDragged = false
-                editingDrag = this.onEditPointer?.('start', this.clientToRay(evt.clientX, evt.clientY)) ?? false
-                if (editingDrag) { evt.preventDefault(); return }
-                dragPos = [evt.clientX, evt.clientY]
-            } else if (evt.button === 1 || evt.button === 2) {
-                this.middleDrag = { startX: evt.clientX, startY: evt.clientY, startCamera: [...this.cameraPosition] }
-            }
-        }, { signal: this.events.signal })
-        canvas.addEventListener('contextmenu', evt => evt.preventDefault(), { signal: this.events.signal })
-        canvas.addEventListener('mousemove', evt => {
-            if (editingDrag) {
-                this.onEditPointer?.('move', this.clientToRay(evt.clientX, evt.clientY))
+            canvas.focus({preventScroll: true})
+            canvas.setPointerCapture(event.pointerId)
+            const point: Point = [event.clientX, event.clientY]
+            pointers.set(event.pointerId, point)
+            if (pointers.size > 1) {
+                if (editing) this.onEditPointer?.('end', null)
+                editing = false
+                dragged = true
                 return
             }
-            if (dragPos) {
-                if (!hasDragged && clickStart && Math.hypot(evt.clientX - clickStart[0], evt.clientY - clickStart[1]) < 4) return
-                hasDragged = true
-                this.yRotation += (evt.clientX - dragPos[0]) / 100
-                this.xRotation += (evt.clientY - dragPos[1]) / 100
-                dragPos = [evt.clientX, evt.clientY]
-                this.redraw()
-            } else if (this.middleDrag) {
-                const deltaX = evt.clientX - this.middleDrag.startX
-                const deltaY = evt.clientY - this.middleDrag.startY
-                const sensitivity = Math.max(0.004, this.viewDist * 0.00035)
-                const right = this.getWorldDirection([1, 0, 0])
-                const up = this.getWorldDirection([0, 1, 0])
-                this.cameraPosition[0] = this.middleDrag.startCamera[0]
-                    - right[0] * deltaX * sensitivity
-                    + up[0] * deltaY * sensitivity
-                this.cameraPosition[1] = this.middleDrag.startCamera[1]
-                    - right[1] * deltaX * sensitivity
-                    + up[1] * deltaY * sensitivity
-                this.cameraPosition[2] = this.middleDrag.startCamera[2]
-                    - right[2] * deltaX * sensitivity
-                    + up[2] * deltaY * sensitivity
-                this.redraw()
-            } else {
-                if (instance.onBlockHover) {
-                    instance.scheduleHover(evt.clientX, evt.clientY)
-                }
+            anchor = clickStart = point
+            dragged = false
+            pan = event.button !== 0
+            editing = !pan && !!this.onEditPointer?.('start', this.clientToRay(...point))
+        }, {signal: this.events.signal})
+        canvas.addEventListener('pointermove', event => {
+            const before = pointers.get(event.pointerId)
+            if (!before) {
+                if (event.pointerType !== 'touch' && this.onBlockHover) this.scheduleHover(event.clientX, event.clientY)
+                return
             }
-        }, { signal: this.events.signal })
-        window.addEventListener('mouseup', evt => {
-            if (editingDrag) this.onEditPointer?.('end', this.clientToRay(evt.clientX, evt.clientY))
-            else if (evt.button === 0 && clickStart && !hasDragged && evt.target === canvas) {
-                const ray = this.clientToRay(evt.clientX, evt.clientY)
-                if (ray) this.onBlockClick?.(ray)
+            const point: Point = [event.clientX, event.clientY]
+            pointers.set(event.pointerId, point)
+            if (pointers.size === 2) {
+                const other = Array.from(pointers).find(([id]) => id !== event.pointerId)![1]
+                const previous = Math.hypot(before[0] - other[0], before[1] - other[1])
+                const current = Math.hypot(point[0] - other[0], point[1] - other[1])
+                if (previous > 1 && current > 1) this.zoomTo(this.viewDist * previous / current)
+                this.panBy((point[0] - before[0]) / 2, (point[1] - before[1]) / 2)
+            } else if (pointers.size === 1 && anchor) {
+                if (editing) { this.onEditPointer?.('move', this.clientToRay(...point)); return }
+                if (!dragged && clickStart && Math.hypot(point[0] - clickStart[0], point[1] - clickStart[1]) < 4) return
+                dragged = true
+                const dx = point[0] - anchor[0], dy = point[1] - anchor[1]
+                if (pan) this.panBy(dx, dy)
+                else this.rotateBy(dx / 100, dy / 100)
+                anchor = point
             }
-            editingDrag = false
-            clickStart = null
-            dragPos = null
-            this.middleDrag = null
-            this.pauseHover(80)
-        }, { signal: this.events.signal })
-        canvas.addEventListener('mouseleave', () => {
-            if (instance.onBlockHover) {
-                instance.pendingHoverPoint = null
-                instance.onBlockHover(null)
-            }
-        }, { signal: this.events.signal })
-        canvas.addEventListener('wheel', evt => {
-            evt.preventDefault()
-            this.pauseHover(120)
-            const forward = this.getWorldDirection([0, 0, -1])
-            const step = -evt.deltaY * Math.max(0.004, this.viewDist * 0.00018)
-            this.translateCamera(forward, step)
-            this.viewDist = Math.max(1, this.viewDist + evt.deltaY * 0.02)
             this.redraw()
-        }, { signal: this.events.signal, passive: false })
+        }, {signal: this.events.signal})
+        const release = (event: PointerEvent) => {
+            if (!pointers.delete(event.pointerId)) return
+            if (!pointers.size) {
+                if (event.type === 'pointerup' && !pan && !dragged && !editing && clickStart) {
+                    const ray = this.clientToRay(event.clientX, event.clientY)
+                    if (ray) this.onBlockClick?.(ray)
+                }
+                endGesture()
+            } else {
+                anchor = pointers.values().next().value ?? null
+                clickStart = null
+                dragged = true
+            }
+            this.pauseHover(80)
+        }
+        for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const)
+            canvas.addEventListener(type, release, {signal: this.events.signal})
+        canvas.addEventListener('contextmenu', event => event.preventDefault(), {signal: this.events.signal})
+        canvas.addEventListener('pointerleave', () => {
+            this.pendingHoverPoint = null
+            this.onBlockHover?.(null)
+        }, {signal: this.events.signal})
+        canvas.addEventListener('wheel', event => {
+            event.preventDefault()
+            this.pauseHover(120)
+            const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1
+            this.zoomTo(this.viewDist * Math.exp(Math.max(-1, Math.min(1, event.deltaY * unit / 600))))
+            this.redraw()
+        }, {signal: this.events.signal, passive: false})
         this.redraw()
 
         window.addEventListener('keydown', (evt) => {
@@ -148,11 +156,7 @@ export class InteractiveCanvas {
             this.keysPressed.delete(evt.key.toLowerCase())
         }, { signal: this.events.signal })
         window.addEventListener('blur', () => {
-            if (editingDrag) this.onEditPointer?.('end', null)
-            editingDrag = false
-            clickStart = null
-            dragPos = null
-            this.middleDrag = null
+            endGesture()
             this.keysPressed.clear()
             this.isAnimating = false
         }, { signal: this.events.signal })
@@ -203,13 +207,30 @@ export class InteractiveCanvas {
     }
 
     private shouldIgnoreKeyboardEvent(evt: KeyboardEvent) {
-        const target = evt.target as HTMLElement | null
-        if (!target) return false
-        const tagName = target.tagName.toLowerCase()
-        return tagName === 'input'
-            || tagName === 'textarea'
-            || tagName === 'select'
-            || target.isContentEditable
+        return evt.defaultPrevented || evt.altKey || evt.metaKey || evt.target !== this.canvas
+    }
+
+    setOrbitControls(enabled: boolean) { this.orbitControls = enabled }
+
+    private rotateBy(yaw: number, pitch: number) {
+        if (!yaw && !pitch) return
+        const forward = this.getWorldDirection([0, 0, -1])
+        const pivot = this.cameraPosition.map((value, axis) => value + forward[axis] * this.viewDist) as [number, number, number]
+        this.yRotation += yaw
+        this.xRotation = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, this.xRotation + pitch))
+        if (this.orbitControls) this.cameraPosition = this.getOrbitCameraPosition(pivot, this.viewDist, this.xRotation, this.yRotation)
+    }
+
+    private panBy(dx: number, dy: number) {
+        const scale = 2 * this.viewDist * Math.tan(VIEW_FOV / 2) / Math.max(1, this.canvas.clientHeight)
+        this.translateCamera(this.getWorldDirection([1, 0, 0]), -dx * scale)
+        this.translateCamera(this.getWorldDirection([0, 1, 0]), dy * scale)
+    }
+
+    private zoomTo(distance: number) {
+        const next = Math.max(1, distance)
+        this.translateCamera(this.getWorldDirection([0, 0, -1]), this.viewDist - next)
+        this.viewDist = next
     }
 
     private isHandledNavigationKey(key: string) {
@@ -254,44 +275,11 @@ export class InteractiveCanvas {
     public screenToRay(screenX: number, screenY: number): RayData | null {
         if (!this.center) return null
 
-        const width = this.canvas.width
-        const height = this.canvas.height
-        const ndcX = (screenX / width) * 2 - 1
-        const ndcY = 1 - (screenY / height) * 2
-        const aspect = (this.canvas as HTMLCanvasElement).clientWidth / (this.canvas as HTMLCanvasElement).clientHeight
-        const fov = 70 * Math.PI / 180
-        const near = 0.1
-        const far = 500.0
-        const proj = mat4.create()
-        mat4.perspective(proj, fov, aspect, near, far)
-        
-        const view = this.createViewMatrix()
-        const invProj = mat4.create()
-        mat4.invert(invProj, proj)
-        const invView = mat4.create()
-        mat4.invert(invView, view)
-        const nearClip = [ndcX, ndcY, -1, 1]
-        const farClip = [ndcX, ndcY, 1, 1]
-
-        const nearView = this.transformVec4(nearClip, invProj)
-        const farView = this.transformVec4(farClip, invProj)
-        const nearWorld = this.transformVec4([nearView[0], nearView[1], nearView[2], 1], invView)
-        const farWorld = this.transformVec4([farView[0], farView[1], farView[2], 1], invView)
-        const rayOrigin: [number, number, number] = [nearWorld[0], nearWorld[1], nearWorld[2]]
-        const rayDir: [number, number, number] = [
-            farWorld[0] - nearWorld[0],
-            farWorld[1] - nearWorld[1],
-            farWorld[2] - nearWorld[2]
-        ]
-
-        const len = Math.sqrt(rayDir[0] ** 2 + rayDir[1] ** 2 + rayDir[2] ** 2)
-        if (len > 0) {
-            rayDir[0] /= len
-            rayDir[1] /= len
-            rayDir[2] /= len
-        }
-
-        return { rayOrigin, rayDir }
+        const aspect = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight)
+        const tangent = Math.tan(VIEW_FOV / 2)
+        const x = (2 * screenX / this.canvas.width - 1) * tangent * aspect
+        const y = (1 - 2 * screenY / this.canvas.height) * tangent
+        return {rayOrigin: [...this.cameraPosition], rayDir: this.getWorldDirection([x, y, -1])}
     }
 
     private createViewMatrix() {
@@ -344,21 +332,6 @@ export class InteractiveCanvas {
         this.cameraPosition[2] += direction[2] * distance
     }
 
-    private transformVec4(v: number[], m: mat4): [number, number, number, number] {
-        const out: [number, number, number, number] = [0, 0, 0, 0]
-        out[0] = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3]
-        out[1] = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3]
-        out[2] = m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3]
-        out[3] = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3]
-        if (out[3] !== 0) {
-            out[0] /= out[3]
-            out[1] /= out[3]
-            out[2] /= out[3]
-            out[3] = 1
-        }
-        return out
-    }
-
     public redraw() {
         if (this.disposed) return
         if (this.framePending) return
@@ -369,7 +342,7 @@ export class InteractiveCanvas {
         })
     }
 
-    private renderImmediately() {
+    public renderImmediately() {
         if (this.disposed) return
         this.yRotation = this.yRotation % (Math.PI * 2)
         this.xRotation = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, this.xRotation))
@@ -412,18 +385,10 @@ export class InteractiveCanvas {
         }
         if (this.keysPressed.has('q')) this.cameraPosition[1] -= moveSpeed
         if (this.keysPressed.has('e')) this.cameraPosition[1] += moveSpeed
-        if (this.keysPressed.has('arrowleft')) this.yRotation -= rotateSpeed
-        if (this.keysPressed.has('arrowright')) this.yRotation += rotateSpeed
-        if (this.keysPressed.has('arrowup')) this.xRotation -= rotateSpeed
-        if (this.keysPressed.has('arrowdown')) this.xRotation += rotateSpeed
-        if (this.keysPressed.has('+') || this.keysPressed.has('=')) {
-            this.translateCamera(forward, zoomSpeed)
-            this.viewDist = Math.max(1, this.viewDist - zoomSpeed)
-        }
-        if (this.keysPressed.has('-') || this.keysPressed.has('_')) {
-            this.translateCamera(forward, -zoomSpeed)
-            this.viewDist += zoomSpeed
-        }
+        this.rotateBy((Number(this.keysPressed.has('arrowright')) - Number(this.keysPressed.has('arrowleft'))) * rotateSpeed,
+            (Number(this.keysPressed.has('arrowdown')) - Number(this.keysPressed.has('arrowup'))) * rotateSpeed)
+        if (this.keysPressed.has('+') || this.keysPressed.has('=')) this.zoomTo(this.viewDist - zoomSpeed)
+        if (this.keysPressed.has('-') || this.keysPressed.has('_')) this.zoomTo(this.viewDist + zoomSpeed)
         this.renderImmediately()
         requestAnimationFrame((time) => this.animate(time))
     }

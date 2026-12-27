@@ -17,9 +17,18 @@ import {
 import {useI18n} from 'vue-i18n';
 import {saveFont} from "../modules/fonts.ts";
 import {storedFileSize} from '../modules/preference-values';
+import {autoTheme, clearThemeListeners, detectTheme, toast} from '../modules/others'
 
 const { t } = useI18n()
-const selectedTheme = ref('grey');
+const backgroundFile = ref<HTMLInputElement>()
+const fontFile = ref<HTMLInputElement>()
+const selectFile = async (event: Event, save: (file: File) => Promise<void>) => {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try { await save(file) } catch (error) { toast.error(t('messages.error', {error: String(error)})) }
+}
 const backgroundImage = ref('null');
 const backgroundSize = ref(0);
 const backgroundDimensions = ref();
@@ -27,30 +36,31 @@ const backgroundName = ref();
 const fontPath = ref();
 const fontName = ref();
 const fontSize = ref(0);
-const background = ref();
-const font = ref();
 const theme = useTheme()
-const layoutModes = [
-  { label: t('individuation.background.layoutModes.stretch'), value: 'stretch', color: 'red-darken-2' },
-  { label: t('individuation.background.layoutModes.repeat'), value: 'repeat', color: 'teal-darken-2' },
-  { label: t('individuation.background.layoutModes.contain'), value: 'contain', color: 'purple-darken-2' },
-  { label: t('individuation.background.layoutModes.cover'), value: 'cover', color: 'blue-darken-2' },
-];
+const selectedTheme = theme.global.name
+const layoutModes = ['cover', 'contain', 'stretch', 'repeat']
 const themes = [
-  { label: t('individuation.theme.options.grey'), value: 'grey', color: 'bg-blue-grey-lighten-5', icon: 'mdi-weather-sunny' },
-  { label: t('individuation.theme.options.blue'), value: 'blue', color: 'blue-darken-2', icon: 'mdi-weather-sunny' },
-  { label: t('individuation.theme.options.darkBlue'), value: 'dark_blue', color: 'indigo-darken-3', icon: 'mdi-moon-waning-crescent' },
-  { label: t('individuation.theme.options.green'), value: 'green', color: 'teal-darken-2', icon: 'mdi-leaf' },
-  { label: t('individuation.theme.options.orange'), value: 'orange', color: 'orange-darken-2', icon: 'mdi-fire' },
-  { label: t('individuation.theme.options.yellow'), value: 'yellow', color: 'yellow-darken-3', icon: 'mdi-fruit-pineapple' },
-  { label: t('individuation.theme.options.brown'), value: 'brown', color: 'brown-darken-3', icon: 'mdi-square-rounded' },
-  { label: t('individuation.theme.options.whiteDark'), value: 'white_dark', color: 'indigo-lighten-3', icon: 'mdi-weather-night' },
-  { label: t('individuation.theme.options.greyDark'), value: 'grey_dark', color: 'black-darken-3', icon: 'mdi-moon-waning-crescent' },
+  ['mcs', 'MCS'], ['mcs_dark', 'MCS Dark'], ['grey', 'grey'], ['blue', 'blue'], ['dark_blue', 'darkBlue'],
+  ['green', 'green'], ['orange', 'orange'], ['yellow', 'yellow'], ['brown', 'brown'], ['white_dark', 'whiteDark'], ['grey_dark', 'greyDark'],
 ]
+const selectPalette = async (value: string) => {
+  if (value === 'auto') {
+    await appStore.set('autoTheme', true)
+    await detectTheme(theme)
+    return
+  }
+  if (autoTheme.value) {
+    clearThemeListeners()
+    autoTheme.value = false
+    await appStore.set('autoTheme', false)
+  }
+  selectedTheme.value = value
+  await appStore.set('selectedTheme', value)
+  if (!theme.themes.value[value].dark) await appStore.set('oldTheme', value)
+}
 onBeforeRouteLeave(navigationGuard)
 
 onMounted(async () => {
-  selectedTheme.value = await appStore.get('selectedTheme', 'blue');
   backgroundImage.value = await appStore.get('backgroundImage', 'null');
   backgroundSize.value = storedFileSize(await appStore.get<unknown>('backgroundSize', 0));
   backgroundDimensions.value = await appStore.get('backgroundDimensions', "null")
@@ -58,7 +68,6 @@ onMounted(async () => {
   fontName.value = await appStore.get('fontName', "null")
   fontSize.value = storedFileSize(await appStore.get<unknown>('fontSize', 0))
   fontPath.value = await appStore.get('fontPath', "null")
-  theme.global.name.value = selectedTheme.value
 });
 
 // All changes below apply instantly through the reactive theme refs — no
@@ -113,14 +122,6 @@ const clearFont = async () => {
   await initTheme();
 }
 
-watch(selectedTheme, (val) => {
-  theme.global.name.value = val
-  appStore.set('selectedTheme', val)
-  // The last manually chosen light theme is what "system dark" restores to.
-  if (val !== 'grey_dark' && val !== 'white_dark') {
-    appStore.set('oldTheme', val)
-  }
-});
 watch(layoutMode, (val) => appStore.setDebounced('layoutMode', val));
 watch(opacity, (val) => appStore.setDebounced('opacity', val));
 watch(backgroundOpacity, (val) => appStore.setDebounced('backgroundOpacity', val));
@@ -128,374 +129,104 @@ watch(backgroundOpacity, (val) => appStore.setDebounced('backgroundOpacity', val
 
 <template>
   <div class="page-view">
-  <v-row no-gutters
-         class="mb-4 animate-row "
-  >
-    <v-col class="mb-4" cols="12">
-        <v-card class="mx-auto v-theme--custom text-primary " elevation="2">
-          <v-toolbar density="compact" class="bg-surface-container pa-3">
-            <v-toolbar-title>
-              <v-icon icon="mdi-palette text-medium-emphasis" class="mr-2"></v-icon>
-              <span class="text-h6 text-medium-emphasis">{{ t('individuation.title') }}</span>
-            </v-toolbar-title>
-          </v-toolbar>
-
-          <v-card-text class="pa-6">
-            <v-card variant="flat" class="mb-3 bg-surface-container">
-              <v-card-text>
-                <v-row align="center">
-                  <v-col cols="2">
-                    <div class="d-flex align-center">
-                      <v-icon icon="mdi-opacity text-medium-emphasis" class="mr-2"></v-icon>
-                      <span class="text-subtitle-1 text-medium-emphasis">{{ t('individuation.opacity.title') }}</span>
-                    </div>
-                  </v-col>
-                  <v-col cols="10">
-                    <div class="d-flex align-center">
-                      <v-slider
-                          v-model="opacity"
-                          :max="1"
-                          :min="0.2"
-                          thumb-label
-                          track-color="blue-grey-lighten-3"
-                          color="blue-darken-2"
-                          class="mr-4"
-                      ></v-slider>
-                      <v-chip
-                          color="blue-darken-2"
-                          label
-                          class="text-white"
-                      >
-                        {{ t('individuation.opacity.value', { value: Math.round(opacity * 100) }) }}
-                      </v-chip>
-                    </div>
-                  </v-col>
-                </v-row>
-              </v-card-text>
-            </v-card>
-            <v-card variant="flat" class="bg-surface-container">
-              <v-card-text>
-                <v-row align="center" justify="center">
-                  <v-col cols="2">
-                    <div class="d-flex align-center">
-                      <v-icon icon="mdi-theme-light-dark text-medium-emphasis" class="mr-2"></v-icon>
-                      <span class="text-subtitle-1 text-medium-emphasis">{{ t('individuation.theme.title') }}</span>
-                    </div>
-                  </v-col>
-                  <v-col cols="10">
-                    <div class="d-flex flex-wrap gap-3">
-                      <v-radio-group
-                          v-model="selectedTheme"
-                          inline
-                          hide-details
-                      >
-                        <v-radio
-                            v-for="theme in themes"
-                            :key="theme.value"
-                            :color="theme.color"
-                            :value="theme.value"
-                            class="text-medium-emphasis"
-                        >
-                          <template v-slot:label>
-                            <v-chip
-                                :color="theme.color"
-                                :variant="selectedTheme === theme.value ? 'elevated' : 'outlined'"
-                                class="ma-1"
-                            >
-                              <v-icon left :icon="theme.icon"></v-icon>
-                              {{ theme.label }}
-                            </v-chip>
-                          </template>
-                        </v-radio>
-                      </v-radio-group>
-                    </div>
-                  </v-col>
-                </v-row>
-              </v-card-text>
-            </v-card>
-          </v-card-text>
-        </v-card>
-    </v-col>
-    <v-col class="mb-4" cols="12">
-      <v-card class="mx-auto" elevation="2">
-        <v-toolbar density="compact" class="bg-surface-container pa-3">
-          <v-toolbar-title>
-            <v-icon icon="mdi-image text-medium-emphasis" class="mr-2"></v-icon>
-            <span class="text-h6 text-medium-emphasis">{{ t('individuation.background.title') }}</span>
-          </v-toolbar-title>
-        </v-toolbar>
-
-        <v-card-text class="pa-4">
-          <v-row class="preview-layout mb-4" v-if="backgroundImage != 'null'">
-            <v-col cols="6" class="image-column">
-              <v-img
-                  :aspect-ratio="16/9"
-                  :style="{
-                    backgroundColor: `rgba(255,255,255, ${1 - backgroundOpacity})`,
-                    backgroundImage: `url(${backgroundUrl})`,
-                    backgroundSize: resolveBackgroundLayout(layoutMode).backgroundSize,
-                    backgroundRepeat: resolveBackgroundLayout(layoutMode).backgroundRepeat,
-                    backgroundPosition: 'center',
-                  }"
-                  contain
-                  transition="fade-transition"
-                  class="image-preview rounded-lg"
-              >
-                <template #default>
-                  <div class="opacity-control pa-2">
-                    <v-slider
-                        v-model="backgroundOpacity"
-                        :max="1"
-                        color="info"
-                        thumb-label
-                    >
-                      <template #prepend>
-                        <v-icon>mdi-opacity</v-icon>
-                      </template>
-                    </v-slider>
-                  </div>
-                </template>
-              </v-img>
-            </v-col>
-
-            <v-col cols="6" class="info-column">
-              <v-card class="h-100" elevation="2">
-                <v-card-title class="d-flex align-center">
-                  <v-icon left>mdi-information</v-icon>
-                  {{ t('individuation.background.imageInfo') }}
-                </v-card-title>
-
-                <v-divider></v-divider>
-
-                <v-card-text>
-                  <v-list density="compact" >
-                    <v-list-item>
-                      <template #prepend>
-                        <v-icon>mdi-file</v-icon>
-                      </template>
-                      <v-list-item-title>{{ t('individuation.background.fileName') }}</v-list-item-title>
-                      <v-list-item-subtitle>{{ backgroundName }}</v-list-item-subtitle>
-                    </v-list-item>
-
-                    <v-list-item>
-                      <template #prepend>
-                        <v-icon>mdi-weight</v-icon>
-                      </template>
-                      <v-list-item-title>{{ t('individuation.background.fileSize') }}</v-list-item-title>
-                      <v-list-item-subtitle>{{ backgroundSize?.toFixed(2) }} kb</v-list-item-subtitle>
-                    </v-list-item>
-
-                    <v-list-item>
-                      <template #prepend>
-                        <v-icon>mdi-arrow-expand</v-icon>
-                      </template>
-                      <v-list-item-title>{{ t('individuation.background.resolution') }}</v-list-item-title>
-                      <v-list-item-subtitle>{{ backgroundDimensions }}</v-list-item-subtitle>
-                    </v-list-item>
-                  </v-list>
-                </v-card-text>
-
-                <v-card-actions class="justify-end">
-                  <v-btn
-                      color="error"
-                      variant="flat"
-                      @click="clearBackGround"
-                  >
-                    <v-icon left>mdi-delete</v-icon>
-                    {{ t('individuation.background.actions.clear') }}
-                  </v-btn>
-                </v-card-actions>
-              </v-card>
-            </v-col>
-          </v-row>
-
-          <v-row class="mb-4">
-            <v-col cols="12">
-              <v-file-input
-                  v-model="background"
-                  accept="image/png, image/jpeg, image/bmp"
-                  :label="t('individuation.background.actions.select')"
-                  density="compact"
-                  show-size
-                  prepend-icon="mdi-folder-open"
-                  @update:model-value="updateBackGround(background)"
-              ></v-file-input>
-            </v-col>
-          </v-row>
-          <v-card variant="flat" class="bg-surface-container mb-3">
-            <v-card-text class="pa-6">
-              <v-row align="center" >
-                <v-col cols="2" class="d-flex align-center text-medium-emphasis">
-                  <v-icon icon="mdi-opacity" class="mr-2"></v-icon>
-                  <span>{{ t('individuation.opacity.title') }}</span>
-                </v-col>
-                <v-col cols="10">
-                  <div class="d-flex align-center">
-                    <v-slider
-                        v-model="backgroundOpacity"
-                        :max="1"
-                        :min="0.2"
-                        thumb-label
-                        track-color="blue-grey-lighten-3"
-                        color="blue-darken-2"
-                        class="mr-4"
-                    ></v-slider>
-                    <v-chip
-                        color="blue-darken-2"
-                        label
-                        class="text-white"
-                    >
-                      {{ Math.round(backgroundOpacity * 100) }}%
-                    </v-chip>
-                  </div>
-                </v-col>
-              </v-row>
-            </v-card-text>
-          </v-card>
-
-          <v-card variant="flat" class="bg-surface-container mb-2">
-            <v-card-text class="pa-6">
-              <v-row align="center">
-                <v-col cols="2" class="d-flex align-center text-medium-emphasis">
-                  <v-icon icon="mdi-image-area" class="mr-2"></v-icon>
-                  <span>{{ t('individuation.background.layoutMode') }}</span>
-                </v-col>
-                <v-col cols="10">
-                  <v-radio-group
-                      v-model="layoutMode"
-                      inline
-                      hide-details
-                  >
-                    <v-radio
-                        v-for="mode in layoutModes"
-                        :key="mode.value"
-                        :value="mode.value"
-                        :color="mode.color"
-                        class="text-medium-emphasis"
-                    >
-                      <template v-slot:label>
-                        <v-chip
-                            :color="mode.color"
-                            :variant="layoutMode === mode.value ? 'elevated' : 'outlined'"
-                            class="ma-1"
-                        >
-                          {{ mode.label }}
-                        </v-chip>
-                      </template>
-                    </v-radio>
-                  </v-radio-group>
-                </v-col>
-              </v-row>
-            </v-card-text>
-          </v-card>
-
-        </v-card-text>
-      </v-card>
-    </v-col>
-    <v-col class="mb-4" cols="12">
-      <v-card class="mx-auto" elevation="2">
-        <v-toolbar density="compact" class="bg-surface-container pa-3">
-          <v-toolbar-title>
-            <v-icon icon="mdi-format-font text-medium-emphasis" class="mr-2"></v-icon>
-            <span class="text-h6 text-medium-emphasis">{{ t('individuation.font.title') }}</span>
-          </v-toolbar-title>
-        </v-toolbar>
-
-        <v-card-text class="pa-4">
-          <v-row class="font-layout mb-4" v-if="fontPath != 'null'">
-            <v-col cols="6" class="image-column">
-              <h2 class="text-h5 mb-4">{{ t('individuation.font.effect.title') }}</h2>
-
-              <div class="mb-5">
-                <p class="sample-text chinese">
-                  {{ t('individuation.font.effect.content1') }}
-                </p>
-                <p class="sample-text chinese bold">
-                  {{ t('individuation.font.effect.content2') }}
-                </p>
-              </div>
-
-              <div class="mb-5">
-                <p class="sample-text english">
-                  {{ t('individuation.font.effect.content3') }}
-                </p>
-                <p class="sample-text english italic">
-                  <i>{{ t('individuation.font.effect.content4') }}</i>
-                </p>
-              </div>
-
-              <div>
-                <p class="sample-text numbers">
-                  {{ t('individuation.font.effect.content5') }}
-                </p>
-                <p class="sample-text numbers transformed">
-                  {{ t('individuation.font.effect.content6') }}
-                </p>
-              </div>
-            </v-col>
-
-            <v-col cols="6" class="info-column">
-              <v-card class="h-100" elevation="2">
-                <v-card-title class="d-flex align-center">
-                  <v-icon left>mdi-information</v-icon>
-                  {{ t('individuation.font.fontInfo') }}
-                </v-card-title>
-
-                <v-divider></v-divider>
-
-                <v-card-text>
-                  <v-list density="compact" >
-                    <v-list-item>
-                      <template #prepend>
-                        <v-icon>mdi-file</v-icon>
-                      </template>
-                      <v-list-item-title>{{ t('individuation.font.fileName') }}</v-list-item-title>
-                      <v-list-item-subtitle>{{ fontName }}</v-list-item-subtitle>
-                    </v-list-item>
-
-                    <v-list-item>
-                      <template #prepend>
-                        <v-icon>mdi-weight</v-icon>
-                      </template>
-                      <v-list-item-title>{{ t('individuation.font.fileSize') }}</v-list-item-title>
-                      <v-list-item-subtitle>{{ fontSize?.toFixed(2) }} kb</v-list-item-subtitle>
-                    </v-list-item>
-
-                  </v-list>
-                </v-card-text>
-
-                <v-card-actions class="justify-end">
-                  <v-btn
-                      color="error"
-                      variant="flat"
-                      @click="clearFont"
-                  >
-                    <v-icon left>mdi-delete</v-icon>
-                    {{ t('individuation.font.actions.clear') }}
-                  </v-btn>
-                </v-card-actions>
-              </v-card>
-            </v-col>
-          </v-row>
-
-          <v-row class="mb-4">
-            <v-col cols="12">
-              <v-file-input
-                  v-model="font"
-                  accept=".ttf, .woff, .woff2, font/ttf, font/woff, font/woff2"
-                  :label="t('individuation.font.actions.select')"
-                  density="compact"
-                  show-size
-                  prepend-icon="mdi-folder-open"
-                  @update:model-value="updateFont(font)"
-              ></v-file-input>
-            </v-col>
-          </v-row>
-        </v-card-text>
-      </v-card>
-    </v-col>
-  </v-row>
+    <section class="workspace-sheet customization">
+      <header class="workspace-header">
+        <h1>{{ t('individuation.title') }}</h1>
+        <v-btn variant="outlined" prepend-icon="mdi-cog-outline" to="/setting">{{ t('settings.title') }}</v-btn>
+      </header>
+      <div class="ui-reading">
+      <section>
+        <h2 class="ui-heading">{{ t('individuation.theme.title') }}</h2>
+        <div class="palette-grid">
+          <button type="button" :aria-pressed="autoTheme" @click="selectPalette('auto')">
+            <span class="swatch auto"><v-icon icon="mdi-theme-light-dark" size="30" /></span>
+            {{ t('settings.theme.autoTheme') }}
+            <v-icon v-if="autoTheme" icon="mdi-check-circle" class="check" size="19" />
+          </button>
+          <button v-for="[value, label] in themes" :key="value" type="button" :aria-pressed="!autoTheme && selectedTheme === value" @click="selectPalette(value)">
+            <span class="swatch" aria-hidden="true" :style="{'--sw-bg':theme.themes.value[value].colors.background, '--sw-fg':theme.themes.value[value].colors['on-surface'], '--sw-main':theme.themes.value[value].colors.primary, '--sw-paper':theme.themes.value[value].colors.surface}">
+              <i class="mock-rail"><b/><b/><b/></i>
+              <i class="mock-sheet"><b/><b/><b/><b/></i>
+            </span>
+            {{ value.startsWith('mcs') ? label : t(`individuation.theme.options.${label}`) }}
+            <v-icon v-if="!autoTheme && selectedTheme === value" icon="mdi-check-circle" class="check" size="19" />
+          </button>
+        </div>
+      </section>
+      <section>
+        <div class="section-heading">
+          <h2><v-icon icon="mdi-image-outline"/>{{ t('individuation.background.title') }}</h2>
+          <div class="workspace-actions">
+            <v-btn v-if="backgroundImage !== 'null'" color="error" variant="text" @click="clearBackGround">{{ t('individuation.background.actions.clear') }}</v-btn>
+            <input ref="backgroundFile" type="file" hidden accept="image/png,image/jpeg,image/bmp,image/webp" @change="selectFile($event, updateBackGround)" />
+            <v-btn variant="outlined" prepend-icon="mdi-folder-open-outline" @click="backgroundFile?.click()">{{ t('individuation.background.actions.select') }}</v-btn>
+          </div>
+        </div>
+        <div v-if="backgroundImage !== 'null'" class="wallpaper">
+          <div class="sample" :style="{...resolveBackgroundLayout(layoutMode), opacity: backgroundOpacity, backgroundImage: `url(${backgroundUrl})`}" />
+          <div>
+            <p>{{ backgroundName }} · {{ backgroundDimensions?.width }} × {{ backgroundDimensions?.height }} · {{ backgroundSize.toFixed(1) }} KiB</p>
+            <div class="slider-row">
+              <span>{{ t('desktop.panelOpacity') }}</span>
+              <v-slider v-model="opacity" :aria-label="t('desktop.panelOpacity')" hide-details density="compact" :max="1" :min=".2" :step=".01" color="primary" />
+              <output>{{ Math.round(opacity * 100) }}%</output>
+            </div>
+            <div class="slider-row">
+              {{ t('desktop.wallpaperOpacity') }}
+              <v-slider v-model="backgroundOpacity" :aria-label="t('desktop.wallpaperOpacity')" hide-details density="compact" :max="1" :min="0" :step=".01" color="primary" />
+              <output>{{ Math.round(backgroundOpacity * 100) }}%</output>
+            </div>
+            <v-btn-toggle v-model="layoutMode" :aria-label="t('individuation.background.layoutMode')" mandatory variant="tonal" color="primary" density="compact">
+              <v-btn v-for="mode in layoutModes" :key="mode" :value="mode">{{ t(`individuation.background.layoutModes.${mode}`) }}</v-btn>
+            </v-btn-toggle>
+          </div>
+        </div>
+      </section>
+      <section>
+        <div class="section-heading">
+          <h2><v-icon icon="mdi-format-font"/>{{ t('individuation.font.title') }}</h2>
+          <div class="workspace-actions">
+            <v-btn v-if="fontPath && fontPath !== 'null'" color="error" variant="text" @click="clearFont">{{ t('individuation.font.actions.clear') }}</v-btn>
+            <input ref="fontFile" type="file" hidden accept=".ttf,.woff,.woff2" @change="selectFile($event, updateFont)" />
+            <v-btn variant="outlined" prepend-icon="mdi-folder-open-outline" @click="fontFile?.click()">{{ t('individuation.font.actions.select') }}</v-btn>
+          </div>
+        </div>
+        <template v-if="fontPath && fontPath !== 'null'">
+          <p>{{ fontName }} · {{ fontSize.toFixed(1) }} KiB</p>
+          <p class="font-preview">{{ t('individuation.font.effect.content1') }} · Aa Bb 0123456789 · <b>{{ t('individuation.font.effect.content3') }}</b></p>
+        </template>
+      </section>
+      </div>
+    </section>
   </div>
 </template>
 
-<style scoped lang="css" src="../assets/css/individuation.css"></style>
+<style scoped>
+.customization section + section { border-top: 1px solid var(--ui-line); padding-block: var(--ui-gap); }
+.section-heading { flex-wrap: wrap; }
+.section-heading .v-icon { color: var(--ui-muted); font-size: 22px; }
+.palette-grid { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 14px; margin: 16px 0 var(--ui-inset); }
+.palette-grid button { display: grid; align-content: start; position: relative; gap: 9px; padding: 7px 7px 10px; font-size: .88rem; border: 1px solid var(--ui-line); border-radius: 12px; transition: border-color var(--motion-fast), background var(--motion-fast); }
+.palette-grid button:hover { background: var(--ui-soft); border-color: var(--ui-edge); }
+.palette-grid button[aria-pressed=true] { background: var(--ui-tint); border-color: var(--ui-accent); font-weight: 600; color: var(--ui-accent); }
+.palette-grid .check { position: absolute; top: 12px; right: 12px; color: var(--ui-accent); background: var(--ui-card); border-radius: 50%; }
+.swatch { display: flex; height: clamp(68px, 10vh, 96px); background: var(--sw-bg); color: var(--sw-fg); border-radius: 7px; padding: 10px; gap: 8%; overflow: hidden; border: 1px solid var(--ui-rule); }
+.swatch.auto { align-items: center; justify-content: center; background: linear-gradient(110deg,#e6efeb 50%,#21312b 50%); color: #147453; }
+.swatch.auto .v-icon { background: white; border-radius: 50%; }
+.swatch i { display: flex; flex-direction: column; gap: 13%; }
+.swatch b { height: 10%; border-radius: 3px; background: currentColor; opacity: .22; }
+.mock-rail { width: 21%; padding-top: 6%; }
+.mock-sheet { flex: 1; padding: 8%; border-radius: 5px; background: var(--sw-paper); }
+.swatch b:first-child { height: 24%; background: var(--sw-main); opacity: 1; }
+.mock-sheet b:first-child { width: 47%; }
+.mock-sheet b:last-child { width: 68%; }
+@media (max-width: 920px) { .palette-grid { grid-template-columns: repeat(auto-fit, minmax(130px,1fr)); } }
+.slider-row { display: flex; align-items: center; gap: 16px; margin-top: 16px; font-size: .92rem; }
+.slider-row output { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+.wallpaper { margin-top: 15px; display: flex; flex-wrap: wrap; gap: 22px; }
+.sample { flex: 1 1 220px; min-height: 140px; background-position: center; border-radius: 8px; }
+.wallpaper > div + div { flex: 2 1 360px; }
+.wallpaper .v-btn-toggle { margin-top: 12px; max-width: 100%; overflow-x: auto; }
+.customization p { margin-top: 8px; color: var(--ui-muted); font-size: .9rem; }
+.customization .font-preview { font-family: CustomFont, sans-serif; font-size: 1.25rem; color: var(--ui-ink); }
+</style>

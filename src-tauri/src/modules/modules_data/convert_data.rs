@@ -39,6 +39,7 @@ pub enum SchematicType {
     We,
     Be,
     McEdit,
+    Axiom,
 }
 
 impl SchematicType {
@@ -50,6 +51,7 @@ impl SchematicType {
             4 => Some(Self::Bg),
             5 => Some(Self::Be),
             6 => Some(Self::McEdit),
+            7 => Some(Self::Axiom),
             _ => None,
         }
     }
@@ -70,6 +72,7 @@ impl SchematicType {
             SchematicType::Bg => "json",
             SchematicType::Be => "mcstructure",
             SchematicType::McEdit => "schematic",
+            SchematicType::Axiom => "bp",
         }
     }
     pub fn type_id(&self) -> &'static i32 {
@@ -80,6 +83,7 @@ impl SchematicType {
             SchematicType::Bg => &4,
             SchematicType::Be => &5,
             SchematicType::McEdit => &6,
+            SchematicType::Axiom => &7,
         }
     }
 }

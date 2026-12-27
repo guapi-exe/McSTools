@@ -106,6 +106,7 @@ export function generateMapArt(input: MapArtInput, progress: Progress = () => {}
     const p = y * width + x
     if (!indices[p]) continue
     const level = elevations[p]! - min + (s.backing ? 1 : 0)
+    elevations[p] = level
     put(x, y, level, indices[p]!)
     if (s.backing) put(x, y, level - 1, backing)
     // Scaffolding is the one palette block that cannot float: it breaks when the block
@@ -117,5 +118,5 @@ export function generateMapArt(input: MapArtInput, progress: Progress = () => {}
     for (let below = level - 1; below >= 0; below -= 1) put(x, y, below, backing)
   }
   progress(100)
-  return { image, indices, width, height, structure: summarizeStructure({ size, palette: ids, colors, blocks, blockCount: 0, counts: {} }) }
+  return { image, indices, elevations, axis: s.axis, width, height, structure: summarizeStructure({ size, palette: ids, colors, blocks, blockCount: 0, counts: {} }) }
 }

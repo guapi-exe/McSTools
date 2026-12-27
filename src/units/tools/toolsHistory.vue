@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import {schematicTypeList} from "../../modules/schematics_data.ts";
+import {schematicTypeName} from "../../modules/schematics_data.ts";
 import { useI18n } from 'vue-i18n';
-const { t: $t } = useI18n();
+const { t: $t, locale } = useI18n();
 import {computed, defineProps, ref, watch, onMounted} from "vue";
 import {HistoryRecordData} from "../../modules/history_data.ts";
 import dayjs from "dayjs";
-import {Requirement} from "../../modules/requirements.ts";
-import {getIconUrl, toast} from "../../modules/others.ts";
+import {compareMaterials} from '../../modules/blueprint_inspection'
+import FormatIcon from '../schematics/FormatIcon.vue'
+import {toast} from "../../modules/others.ts";
+import {getIconUrl} from '../../modules/block_icons'
 import {copySchematic} from "../../modules/copy_file.ts";
 import {fetch_history, schematic_id} from "../../modules/tools_data.ts";
 
@@ -18,13 +20,16 @@ const props = defineProps<{
 // requirements/blocks snapshot), so it is fetched lazily — only when this
 // panel is actually opened with no history present yet.
 const loadingHistory = ref(false)
+const failed = ref(false)
 const ensureHistory = async () => {
   if (props.data || loadingHistory.value || !schematic_id.value) return
   loadingHistory.value = true
+  failed.value = false
   try {
     await fetch_history(schematic_id.value)
   } catch (error) {
-    toast.error(`加载失败:${error}`, {timeout: 3000})
+    failed.value = true
+    toast.error(String(error), {timeout: 3000})
   } finally {
     loadingHistory.value = false
   }
@@ -53,270 +58,93 @@ const reversedRequirements = computed(() => {
   return props.data ? [...props.data.requirements].reverse() : [];
 });
 
-export interface Different {
-  id: string,
-  zh_cn: string,
-  num: number
+const compareDialog = ref(false)
+const onlyChanges = ref(true)
+const currentDiff = computed(() => compareDialog.value ? compareMaterials(
+  reversedRequirements.value[indexId.value] ?? [], reversedRequirements.value[indexId.value + 1] ?? [],
+) : [])
+const visibleChanges = computed(() => onlyChanges.value ? currentDiff.value.filter(item => item.delta !== 0) : currentDiff.value)
+function showDiff(index: number) {
+  if (!reversedRequirements.value[index + 1] || !reversedRequirements.value[index]) return
+  indexId.value = index
+  onlyChanges.value = true
+  compareDialog.value = true
 }
-
-const compareDialog = ref(false);
-const currentDiff = ref<Array<{type: 'add' | 'remove' | 'change', data: Requirement}>>([]);
-
-const generateDiff = (current: Requirement[], previous: Requirement[]) => {
-  const diff: Array<{type: 'add' | 'remove' | 'change', data: Different}> = [];
-
-  const prevMap = new Map(previous.map(r => [r.id, r]));
-  const currMap = new Map(current.map(r => [r.id, r]));
-
-  currMap.forEach((curr, id) => {
-    const prev = prevMap.get(id);
-    if (!prev) {
-      diff.push({type: 'add', data: curr});
-    } else if (prev.num !== curr.num) {
-      curr.num = curr.num - prev.num
-      if (curr.num > 0){
-        diff.push({type: 'add', data: curr});
-      }else {
-        diff.push({type: 'remove', data: curr});
-      }
-    }
-  });
-
-  prevMap.forEach((prev, id) => {
-    if (!currMap.has(id)) {
-      diff.push({type: 'remove', data: prev});
-    }
-  });
-
-  return diff;
-};
-
-const showDiff = (index: number) => {
-  if (index < reversedSchematics.value.length - 1) {
-    const current = reversedRequirements.value[index];
-    const previous = reversedRequirements.value[index + 1];
-    currentDiff.value = generateDiff(current, previous);
-    compareDialog.value = true;
-  }
-};
+watch(() => props.data, () => { compareDialog.value = false })
 </script>
 
 <template>
-  <v-alert
-      v-if="loadingHistory"
-      type="info"
-      variant="tonal"
-      density="compact"
-      class="mb-4"
-  >
-    <v-progress-circular indeterminate size="18" width="2" class="mr-2" />
-    {{ $t('common.loading') }}
-  </v-alert>
-  <v-row no-gutters
-         class="mb-4"
-  >
-    <v-col>
-      <v-timeline side="end" align="start" line-color="grey-lighten-2">
-        <v-timeline-item
-            v-for="(bp, index) in reversedSchematics"
-            :key="bp.id"
-            size="x-small"
-            fill-dot
-            icon="mdi-cube-scan"
-            dot-color="info"
-        >
-          <template #opposite>
-            <span class="text-caption text-grey-darken-1">{{ formatTime(bp.updated_at) }}</span>
-          </template>
-
-          <div class="d-flex justify-space-between align-start">
-            <div class="flex-grow-1">
-              <div class="d-flex align-center flex-wrap ga-2 mb-2">
-                <span v-if="bp.schematic_type == -1" class="text-subtitle-1 text-red-lighten-1">{{$t('toolsHistory.unparsed')}}</span>
-                <span class="text-h6 text-blue-darken-4">{{ bp.name }}</span>
-                <v-chip
-                    variant="outlined"
-                    color="green-darken-2"
-                    size="small"
-                >
-                  <v-icon start icon="mdi-account"></v-icon>
-                  {{ bp.user }}
-                </v-chip>
-              </div>
-
-              <div class="d-flex flex-wrap align-center ga-2 mb-2">
-                <v-chip
-                    color="orange-lighten-4"
-                    size="small"
-                    class="text-orange-darken-4"
-                >
-                  <v-icon start icon="mdi-cube"></v-icon>
-                  {{ bp.game_version }}
-                </v-chip>
-                <v-chip
-                    color="deep-purple"
-                    variant="outlined"
-                    size="small"
-                    class="dimension-chip"
-                >
-                  <div class="d-flex align-center">
-                    <v-icon icon="mdi-axis-arrow" class="mr-1"></v-icon>
-                    <div class="dimension-values">
-                            <span v-for="(dim, index) in parseDimensions(bp.sizes)" :key="index">
-                              {{ dim }}
-                              <v-icon v-if="index < 2" icon="mdi-close" size="x-small" class="mx-1"></v-icon>
-                            </span>
-                    </div>
-                  </div>
-                </v-chip>
-              </div>
-
-              <p class="text-caption text-grey-darken-2 mb-2">
-                {{ bp.description }}
-              </p>
-
-              <div class="d-flex flex-wrap align-center ga-3">
-                <div class="d-flex align-center">
-                  <v-icon icon="mdi-format-list-bulleted-type" size="small" class="me-1"></v-icon>
-                  <span class="text-caption">{{ schematicTypeList[bp.schematic_type as 1 | 2 | 3 | 4] }}</span>
-                </div>
-                <div class="d-flex align-center">
-                  <v-icon icon="mdi-tag" size="small" class="me-1"></v-icon>
-                  <span class="text-caption">v{{ bp.version }}</span>
-                </div>
-              </div>
+  <section class="ui-reading history-list">
+    <v-progress-linear v-if="loadingHistory" indeterminate color="primary" />
+    <v-btn v-else-if="failed" variant="tonal" @click="ensureHistory">{{ $t('desktop.retry') }}</v-btn>
+    <div v-else-if="!reversedSchematics.length" class="ui-empty"><v-icon icon="mdi-history" size="36" />{{ $t('desktop.noVersions') }}</div>
+    <article v-for="(bp, index) in reversedSchematics" :key="`${bp.id}:${bp.version}`" class="revision">
+      <div class="revision-date"><strong>v{{ bp.version }}</strong><time>{{ formatTime(bp.updated_at) }}</time></div>
+      <FormatIcon :type="bp.schematic_type" />
+      <div class="revision-content">
+        <h3>{{ bp.name }}</h3>
+        <div class="ui-muted">
+          {{ schematicTypeName(bp.schematic_type, locale) ?? $t('toolsHistory.unparsed') }}
+          <template v-if="bp.game_version"> · {{ bp.game_version }}</template>
+          <template v-if="bp.sizes"> · {{ parseDimensions(bp.sizes).join(' × ') }}</template>
+          <template v-if="bp.user"> · {{ bp.user }}</template>
+        </div>
+        <p v-if="bp.description">{{ bp.description }}</p>
+      </div>
+      <div class="workspace-actions">
+        <v-btn v-if="reversedRequirements[index + 1] && reversedRequirements[index]" variant="text" prepend-icon="mdi-compare-horizontal" @click="showDiff(index)">{{ $t('toolsHistory.diffCompare') }}</v-btn>
+        <v-btn variant="outlined" prepend-icon="mdi-tray-arrow-up" @click="copySchematic(bp.id, bp.sub_type, bp.version, bp.schematic_type, bp.name)">{{ $t('toolsHistory.exportSchematic') }}</v-btn>
+      </div>
+    </article>
+  </section>
+  <v-dialog v-model="compareDialog" max-width="860" scrollable>
+    <v-card class="compare-card">
+      <v-card-title class="d-flex align-center ga-3">
+        {{ $t('toolsHistory.diffRequirements') }}
+        <v-spacer />
+        <v-switch v-model="onlyChanges" :label="$t('desktop.changesOnly')" hide-details density="compact" />
+        <v-btn icon="mdi-close" variant="text" size="small" :aria-label="$t('desktop.close')" @click="compareDialog = false" />
+      </v-card-title>
+      <div class="change-row change-heading">
+        <span>{{ $t('toolsHistory.currentRequirements') }}</span>
+        <span>v{{ reversedSchematics[indexId + 1]?.version }}</span>
+        <span>v{{ reversedSchematics[indexId]?.version }}</span>
+        <span>{{ $t('desktop.delta') }}</span>
+      </div>
+      <v-virtual-scroll v-if="visibleChanges.length" :items="visibleChanges" :item-height="55" class="changes">
+        <template #default="{item}">
+          <div :key="item.id" class="change-row">
+            <div class="change-name">
+              <img width="30" height="30" :src="getIconUrl(item.id)" alt="" loading="lazy" decoding="async"/>
+              <div class="ui-truncate">{{ item.zh_cn || item.id }}<small class="ui-truncate ui-muted">{{ item.id }}</small></div>
             </div>
-
-            <div class="d-flex flex-column align-center ga-2 ml-4">
-              <v-btn
-                  variant="tonal"
-                  color="info"
-                  prepend-icon="mdi-download"
-                  size="small"
-                  @click="copySchematic(bp.id, bp.sub_type, bp.version, bp.schematic_type, bp.name)"
-              >
-                {{$t('toolsHistory.exportSchematic')}}
-              </v-btn>
-              <div class="d-flex ga-1">
-                <v-btn
-                    variant="tonal"
-                    color="green"
-                    prepend-icon="mdi-compare-horizontal"
-                    size="small"
-                    @click.stop="showDiff(index); indexId = index"
-                    :disabled="index >= reversedSchematics.length - 1"
-                >
-                  {{$t('toolsHistory.diffCompare')}}
-                </v-btn>
-              </div>
-            </div>
+            <span class="ui-muted">{{ item.before.toLocaleString() }}</span>
+            <span>{{ item.num.toLocaleString() }}</span>
+            <strong :class="item.delta > 0 ? 'text-success' : item.delta < 0 ? 'text-error' : 'ui-muted'">{{ item.delta > 0 ? '+' : '' }}{{ item.delta.toLocaleString() }}</strong>
           </div>
-        </v-timeline-item>
-      </v-timeline>
-    </v-col>
-  </v-row>
-  <v-dialog v-model="compareDialog" max-width="1100" scrollable>
-    <v-row class="h-100 ma-0" style="min-height: 70vh;">
-      <v-col cols="12" sm="6" class="h-100">
-        <v-card class="h-100 d-flex flex-column">
-          <v-card-title class="d-flex align-center">
-            <v-icon icon="mdi-clock-time-eight-outline" class="mr-2"></v-icon>
-            {{$t('toolsHistory.currentRequirements')}}
-          </v-card-title>
-          <v-card-text class="flex-grow-1 overflow-y-auto" style="max-height: 100vh;">
-            <v-list lines="two">
-              <v-list-item
-                  v-for="(item, i) in reversedRequirements[indexId]"
-                  :key="i"
-              >
-                <template #prepend>
-                  <v-avatar size="32" rounded="0" class="mr-2">
-                    <img :src="getIconUrl(item.id)" :alt="item.zh_cn">
-                  </v-avatar>
-                </template>
-                <v-list-item-title>
-                  {{ item.zh_cn }}
-                  <v-chip
-                      size="small"
-                      color="orange-lighten-1"
-                      class="ml-2"
-                  >
-                    <v-icon start icon="mdi-cube"></v-icon>
-                    {{ item.num }}
-                  </v-chip>
-                </v-list-item-title>
-
-                <v-list-item-subtitle>
-                  {{ item.id }}
-                </v-list-item-subtitle>
-              </v-list-item>
-            </v-list>
-          </v-card-text>
-        </v-card>
-      </v-col>
-      <v-col cols="12" sm="6" class="h-100">
-        <v-card class="h-100 d-flex flex-column">
-          <v-card-title class="d-flex align-center">
-            <v-icon icon="mdi-compare-horizontal" class="mr-2"></v-icon>
-            {{$t('toolsHistory.diffRequirements')}}
-          </v-card-title>
-          <v-card-text class="flex-grow-1 overflow-y-auto" style="max-height: 100vh;">
-            <v-list lines="two">
-              <v-list-item
-                  v-for="(item, i) in currentDiff"
-                  :key="i"
-                  :class="{
-                    'text-green-darken-2': item.type === 'add',
-                    'text-red-darken-2': item.type === 'remove',
-                  }"
-              >
-                <template #prepend>
-                  <v-icon
-                      size="26"
-                      :icon="item.type === 'add' ? 'mdi-plus-circle'
-                       : item.type === 'remove' ? 'mdi-minus-circle'
-                       : item.data.num > 0  ? 'mdi-plus-circle'
-                       : 'mdi-minus-circle'"
-                  ></v-icon>
-                  <v-avatar size="32" rounded="0" class="mr-2">
-                    <img :src="getIconUrl(item.data.id)" :alt="item.data.id">
-                  </v-avatar>
-                </template>
-
-                <v-list-item-title>
-                  {{ item.data.zh_cn }}
-                  <v-chip
-                      size="small"
-                      color="orange-lighten-1"
-                      class="ml-2"
-                  >
-                    <v-icon start :icon="item.type === 'add' ? 'mdi-plus'
-                       : item.type === 'remove' ? 'mdi-minus'
-                       : item.data.num > 0  ? 'mdi-plus'
-                       : 'mdi-minus'"></v-icon>
-                    {{ Math.abs(item.data.num) }}
-                  </v-chip>
-                </v-list-item-title>
-
-                <v-list-item-subtitle>
-                  {{ item.data.id }}
-                </v-list-item-subtitle>
-              </v-list-item>
-            </v-list>
-          </v-card-text>
-        </v-card>
-      </v-col>
-    </v-row>
+        </template>
+      </v-virtual-scroll>
+      <p v-else class="ui-empty">{{ $t('desktop.noMaterialChanges') }}</p>
+    </v-card>
   </v-dialog>
 </template>
 
 <style scoped>
-.v-timeline-item {
-  min-height: 100px;
-}
-
-.dimension-values {
-  display: inline-flex;
-  align-items: center;
-}
+.history-list { max-width: 1240px; padding-top: 8px; }
+.revision { display: grid; grid-template-columns: 142px auto minmax(0, 1fr) auto; align-items: center; gap: 18px; padding: 22px 0; }
+.revision + .revision { border-top: 1px solid var(--ui-line); }
+.revision-date strong { color: var(--ui-accent); font-size: 1rem; }
+.revision-date time, .revision-content .ui-muted { display: block; font-size: .865rem; margin-top: 4px; color: var(--ui-muted); }
+.revision-content { overflow-wrap: anywhere; }
+.revision-content h3 { font-size: 1rem; font-weight: 600; }
+.revision-content p { margin-top: 8px; white-space: pre-wrap; }
+.compare-card .v-switch { flex: none; }
+.changes { max-height: 64vh; flex: 1 1 auto; }
+.change-row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 16%); align-items: center; height: 55px; padding-inline: 24px; text-align: end; border-bottom: 1px solid var(--ui-rule); }
+.change-row > :first-child { text-align: start; }
+.change-heading { height: 40px; background: var(--ui-soft); font-size: .87rem; font-weight: 580; flex: none; }
+.change-name { display: flex; gap: 12px; align-items: center; min-width: 0; }
+.change-name img { object-fit: contain; image-rendering: pixelated; }
+.change-name small { display: block; }
+@media (max-width: 1120px) { .revision { gap: 12px; grid-template-columns: 128px auto minmax(0, 1fr) 156px; } .workspace-actions { justify-content: end; } }
 </style>

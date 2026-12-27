@@ -1,9 +1,8 @@
 use crate::data_files::files::FileManager;
 use crate::database::db_apis::schematics_api::{
-    delete_schematic_data, find_schematic, update_schematic_classification,
+    find_schematic, update_schematic_classification,
     update_schematic_game_version, update_schematic_name,
 };
-use crate::database::db_apis::user_api::add_user_schematic;
 use crate::database::db_control::DatabaseState;
 use crate::utils::block_state_pos_list::{BlockData, BlockPos};
 use crate::utils::minecraft_data::je_blocks_data::BlocksData;
@@ -153,37 +152,80 @@ pub(crate) fn validate_preview_size(size: crate::utils::schematic_data::Size) ->
 #[tauri::command]
 pub async fn encode_uploaded_schematic(
     app: tauri::AppHandle,
-    file_name: String,
-    data: Vec<u8>,
-    update: bool,
-    update_id: i64,
-) -> Result<(), String> {
+    request: tauri::ipc::Request<'_>,
+) -> Result<ImportOutcome, String> {
+    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
+        return Err("blueprint import requires binary IPC".into());
+    };
+    let (meta, source) = decode_upload(body).map_err(|e| e.to_string())?;
+    import_bytes(app, meta, source.to_vec()).await
+}
+
+// Library exports and API downloads already have bytes in Rust. They never
+// need to build a WebView IPC envelope or wait for a local drop dialog.
+pub(crate) async fn import_native(app: tauri::AppHandle, name: String, data: Vec<u8>) -> Result<(), String> {
+    import_bytes(app, UploadMetadata{ protocol:1, name, update_id:None, folder:String::new(), keep_duplicate:true }, data).await.map(|_| ())
+}
+
+async fn import_bytes(app: tauri::AppHandle, meta: UploadMetadata, data: Vec<u8>) -> Result<ImportOutcome, String> {
     let _permit = IMPORT_WORKER
         .acquire()
         .await
         .map_err(|_| "import worker is unavailable")?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<ImportOutcome> {
         let _permit = _permit;
         use tauri::Manager;
-        let prepared = super::blueprint_import::prepare_import(
-            &file_name,
-            data,
-            &app.state::<VersionData>(),
-            &app.state::<BlocksData>(),
+        let mut prepared = super::blueprint_import::prepare_import(
+            &meta.name, data, &app.state::<VersionData>(), &app.state::<BlocksData>(),
         )?;
         let db = app.state::<DatabaseState>();
         let mut conn = db.0.get()?;
-        super::blueprint_import::persist_import(
-            &mut conn,
-            &app.state::<FileManager>(),
-            prepared,
-            update.then_some(update_id),
-        )?;
-        Ok(())
+        let files = app.state::<FileManager>();
+        if meta.update_id.is_none() {
+            if !meta.keep_duplicate {
+                if let Some(id) = super::blueprint_import::duplicate_id(&conn, &files, &prepared)? {
+                    return Ok(ImportOutcome {id, duplicate: true});
+                }
+            }
+            prepared.schematic.classification = meta.folder;
+        }
+        let id = super::blueprint_import::persist_import(&mut conn, &files, prepared, meta.update_id)?;
+        Ok(ImportOutcome {id, duplicate: false})
     })
     .await
     .map_err(|_| "blueprint import worker failed".to_string())?
     .map_err(|error| format!("{error:#}"))
+}
+
+#[derive(serde::Serialize)]
+pub struct ImportOutcome {
+    id: i64,
+    duplicate: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadMetadata {
+    protocol: u8,
+    name: String,
+    update_id: Option<i64>,
+    keep_duplicate: bool,
+    folder: String,
+}
+
+fn decode_upload(body: &[u8]) -> Result<(UploadMetadata, &[u8])> {
+    anyhow::ensure!(body.len() >= 4, "missing upload metadata");
+    let len = u32::from_le_bytes(body[..4].try_into()?) as usize;
+    anyhow::ensure!(len <= 8192 && len <= body.len() - 4, "invalid upload metadata length");
+    let meta: UploadMetadata = serde_json::from_slice(&body[4..4+len])?;
+    anyhow::ensure!(meta.protocol == 1 && meta.update_id.is_none_or(|id| id > 0)
+        && meta.name.len() <= 1024 && !meta.name.contains(['/', '\\', '\0'])
+        && super::batch_archive::supported(&meta.name), "invalid upload metadata or unsupported blueprint format");
+    anyhow::ensure!(meta.folder.len() <= 4096 && !meta.folder.contains(['\\', ':', '\0'])
+        && (meta.folder.is_empty() || meta.folder.split('/').all(|part| !matches!(part.trim(), "" | "." | ".."))), "invalid relative folder");
+    let data = &body[4+len..];
+    crate::utils::parse_limits::ParseLimits::default().validate_input(data.len())?;
+    Ok((meta, data))
 }
 
 #[tauri::command]
@@ -266,20 +308,18 @@ pub async fn get_schematic_preview_data(
 }
 
 #[tauri::command]
-pub async fn delete_schematic(
-    db: State<'_, DatabaseState>,
-    file_manager: State<'_, FileManager>,
-    id: i64,
-) -> Result<bool, String> {
-    async move {
-        let mut conn = db.0.get()?;
-        delete_schematic_data(&mut conn, id)?;
-        //file_manager.delete_schematic_dir(id)?; 删文件权限问题暂时不实现
-        add_user_schematic(&mut conn, -1)?;
-        Ok(true)
-    }
-    .await
-    .map_err(|e: anyhow::Error| e.to_string())
+pub async fn delete_schematic(db: State<'_, DatabaseState>, id: i64) -> Result<bool, String> {
+    delete_schematics(db, vec![id]).await.map(|_|true)
+}
+
+#[tauri::command]
+pub async fn delete_schematics(db: State<'_, DatabaseState>, ids: Vec<i64>) -> Result<usize,String> {
+    let pool = db.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = pool.get().map_err(|err|err.to_string())?;
+        crate::database::db_apis::schematics_api::soft_delete_selection(&mut conn, &ids)
+            .map_err(|err|err.to_string())
+    }).await.map_err(|err|err.to_string())?
 }
 
 #[tauri::command]
@@ -341,7 +381,7 @@ fn set_game_data_version(
     };
 
     match schematic_type {
-        1 => {
+        1 | 7 => {
             root.insert("DataVersion".to_string(), Value::Int(data_version));
         }
         2 => {

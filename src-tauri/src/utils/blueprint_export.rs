@@ -67,15 +67,20 @@ pub fn export_formats() -> Vec<ExportFormat> {
             3,
             "WorldEdit",
             "schem",
-            vec![(0, "Sponge v2"), (1, "Sponge v3")],
+            vec![(1, "Sponge v3"), (0, "Sponge v2")],
         ),
         (6, "MCEdit", "schematic", vec![(-1, "MCEdit / Alpha")]),
+        (7, "Axiom", "bp", vec![(-1, "Blueprint v2")]),
         (1, "Create / Vanilla", "nbt", vec![(-1, "Java Structure")]),
         (
             4,
             "Building Gadgets",
             "json",
-            vec![(0, "v1"), (1, "v2"), (2, "v3")],
+            vec![
+                (0, "BG2 · 1.20.1+"),
+                (1, "BG · 1.14–1.19"),
+                (2, "BG · 1.12.2"),
+            ],
         ),
         (5, "Bedrock", "mcstructure", vec![(-1, "BE Structure")]),
     ]
@@ -104,13 +109,14 @@ pub fn extension(format: i32) -> Result<&'static str> {
         4 => "json",
         5 => "mcstructure",
         6 => "schematic",
+        7 => "bp",
         _ => anyhow::bail!("unsupported export format"),
     })
 }
 
 pub fn validate(options: &ExportOptions, source_version: Option<i32>) -> Result<Option<i32>> {
     let allowed = match options.format {
-        1 | 5 | 6 => options.subtype == -1,
+        1 | 5 | 6 | 7 => options.subtype == -1,
         2 => (3..=7).contains(&options.subtype),
         3 => (0..=1).contains(&options.subtype),
         4 => (0..=2).contains(&options.subtype),
@@ -140,7 +146,10 @@ pub fn validate(options: &ExportOptions, source_version: Option<i32>) -> Result<
         options.overrides.is_empty(),
         "replacement rules require an explicit target Java version"
     );
-    // BG has no Java DataVersion tag; a format-only BG export retains states
+    if options.format == 4 && options.subtype == 2 {
+        return Ok(Some(1343));
+    }
+    // Modern BG has no Java DataVersion tag; a format-only BG export retains states
     // even when the source itself has no version information.
     if options.format == 4 {
         return Ok(source_version);
@@ -153,7 +162,9 @@ pub fn validate(options: &ExportOptions, source_version: Option<i32>) -> Result<
             "MCEdit requires an explicit Minecraft 1.7.10–1.12.2 target for a modern source"
         );
     } else {
-        let minimum = if options.format == 3 && options.subtype == 1 {
+        let minimum = if options.format == 7 {
+            3465
+        } else if options.format == 3 && options.subtype == 1 {
             5
         } else {
             1343
@@ -316,6 +327,7 @@ pub fn encode_named(
         data
     };
     let mut value = match options.format {
+        7 => return crate::axiom::encode(data, data_version.unwrap(), name),
         1 => ToCreateSchematic::new(data)?
             .create_schematic_for_data_version(options.include_air, data_version.unwrap()),
         2 => ToLmSchematic::new(data)?
@@ -381,13 +393,11 @@ pub fn encode_named(
             }
         }
     }
-    let opts = if options.format == 6 {
-        fastnbt::SerOpts::new().root_name("Schematic")
-    } else {
-        fastnbt::SerOpts::new()
-    };
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&fastnbt::to_bytes_with_opts(&value, opts)?)?;
+    encoder.write_all(&crate::data_files::files::nbt_bytes(
+        &value,
+        options.format,
+    )?)?;
     Ok(encoder.finish()?)
 }
 
@@ -526,6 +536,193 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worldedit_wire_roots_match_sponge_readers() {
+        use std::io::Read;
+        let data = fixture(&["minecraft:stone", "minecraft:air"]);
+        for (subtype, header) in [
+            (0, &b"\x0a\x00\x09Schematic"[..]),
+            (1, &b"\x0a\x00\x00\x0a\x00\x09Schematic"[..]),
+        ] {
+            let bytes = encode(&data, &options(3, subtype, None), Some(4440)).unwrap();
+            let mut raw = Vec::new();
+            flate2::read::GzDecoder::new(bytes.as_slice())
+                .read_to_end(&mut raw)
+                .unwrap();
+            assert!(raw.starts_with(header));
+            let reader = WeSchematic::new_from_bytes(bytes).unwrap();
+            assert_eq!(reader.get_type().unwrap(), subtype);
+            assert_eq!(reader.get_data_version(subtype).unwrap(), 4440);
+            assert_eq!(
+                reader.get_blocks_pos().unwrap().blocks.elements[0]
+                    .block
+                    .id
+                    .name
+                    .as_ref(),
+                "minecraft:stone"
+            );
+        }
+    }
+
+    fn issue_sample(number: i32) -> Vec<u8> {
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("MCS_ISSUE_FIXTURES")
+                .expect("set MCS_ISSUE_FIXTURES to the directory containing issue-N.zip"),
+        );
+        let zip = std::fs::read(dir.join(format!("issue-{number}.zip"))).unwrap();
+        let mut entries = crate::modules::batch_archive::extract(
+            &zip,
+            1,
+            16 << 20,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        entries.pop().unwrap().bytes
+    }
+
+    #[test]
+    #[ignore = "requires the public #32 build.zip sample as issue-32.zip"]
+    fn issue_sample_worldedit_32() {
+        let input = WeSchematic::new_from_bytes(issue_sample(32)).unwrap();
+        assert_eq!(input.get_type().unwrap(), 1);
+        let data = input.get_blocks_pos().unwrap();
+        let version = Some(input.get_data_version(1).unwrap());
+        let lm = encode(&data, &options(2, 6, None), version).unwrap();
+        let converted = LmSchematic::new_from_bytes(lm)
+            .unwrap()
+            .get_blocks_pos()
+            .unwrap();
+        for subtype in [0, 1] {
+            let bytes = encode(&converted, &options(3, subtype, None), version).unwrap();
+            let output = WeSchematic::new_from_bytes(bytes).unwrap();
+            assert_eq!(output.get_type().unwrap(), subtype);
+            let reread = output.get_blocks_pos().unwrap();
+            assert_eq!(reread.blocks.elements.len(), data.blocks.elements.len());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the public #39 default.zip sample as issue-39.zip"]
+    fn issue_sample_bedrock_39() {
+        use crate::be_schematic::be_schematic::BESchematic;
+        let input = LmSchematic::new_from_bytes(issue_sample(39)).unwrap();
+        let data = input.get_blocks_pos().unwrap();
+        let bytes = encode(&data, &options(5, -1, None), None).unwrap();
+        let output = BESchematic::new_from_bytes(bytes)
+            .unwrap()
+            .get_blocks_pos()
+            .unwrap();
+        let mut before: HashMap<_, _> = data
+            .blocks
+            .elements
+            .iter()
+            .map(|b| ((b.pos.x, b.pos.y, b.pos.z), &b.block))
+            .collect();
+        let mut errors = std::collections::BTreeMap::new();
+        let mut changes = std::collections::BTreeMap::new();
+        for record in &output.blocks.elements {
+            let block = before
+                .remove(&(record.pos.x, record.pos.y, record.pos.z))
+                .expect("unexpected or duplicated coordinate");
+            let result = &record.block;
+            if block.id != result.id {
+                *errors
+                    .entry(format!("{} -> {}", block.id.name, result.id.name))
+                    .or_insert(0) += 1;
+            }
+            for (key, value) in &block.properties {
+                if result.properties.get(key) == Some(value) {
+                    continue;
+                }
+                *changes
+                    .entry(format!("{}:{}", block.id.name, key))
+                    .or_insert(0) += 1;
+                // BE 1.21.111 does not encode manual per-side overrides. This file
+                // includes disconnected panes adjacent to full concrete blocks.
+                if !(block.id.name.as_ref() == "minecraft:cyan_stained_glass_pane"
+                    && matches!(key.as_ref(), "north" | "south" | "east" | "west")
+                    && value.as_ref() == "false"
+                    && result
+                        .properties
+                        .get(key)
+                        .is_some_and(|v| v.as_ref() == "true"))
+                {
+                    *errors
+                        .entry(format!(
+                            "{}:{}={} -> {:?}",
+                            block.id.name,
+                            key,
+                            value,
+                            result.properties.get(key)
+                        ))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        println!(
+            "checked {} cells; differences by key: {changes:?}",
+            data.blocks.elements.len()
+        );
+        assert!(before.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn gadgets_112_sparse_named_palette_round_trip() {
+        use crate::building_gadges::bg_schematic::BgSchematic;
+        let mut data = fixture(&[
+            "minecraft:oak_planks",
+            "minecraft:air",
+            "minecraft:spruce_log",
+            "minecraft:light_gray_wool",
+            "minecraft:birch_slab",
+            "other:planks",
+        ]);
+        Arc::make_mut(&mut data.blocks.elements[2].block)
+            .properties
+            .insert("axis".into(), "x".into());
+        Arc::make_mut(&mut data.blocks.elements[4].block)
+            .properties
+            .insert("type".into(), "top".into());
+        let opt = options(4, 2, Some(1343));
+        assert!(validate(&options(4, 0, Some(1343)), Some(3955)).is_err());
+        assert!(validate(&options(4, 2, Some(3955)), Some(3955)).is_err());
+        let bytes = encode(&data, &opt, Some(3955)).unwrap();
+        let mut root: Value = fastsnbt::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let Value::Compound(map) = &mut root else {
+            panic!()
+        };
+        let Some(Value::List(entries)) = map.get_mut("mapIntState") else {
+            panic!()
+        };
+        for (index, name, k, v) in [
+            (0, "planks", "variant", "oak"),
+            (2, "log", "axis", "x"),
+            (3, "wool", "color", "silver"),
+            (4, "wooden_slab", "half", "top"),
+        ] {
+            let Value::Compound(entry) = &entries[index] else {
+                panic!()
+            };
+            let Value::Compound(state) = &entry["mapState"] else {
+                panic!()
+            };
+            assert_eq!(state["Name"], Value::String(format!("minecraft:{name}")));
+            let Value::Compound(properties) = &state["Properties"] else {
+                panic!()
+            };
+            assert_eq!(properties[k], Value::String(v.into()));
+        }
+        entries.reverse();
+        let decoded = BgSchematic::new_from_data(fastsnbt::to_string(&root).unwrap().into_bytes())
+            .unwrap()
+            .get_blocks_pos()
+            .unwrap();
+        assert_eq!(decoded.blocks.elements.len(), 5);
+        for row in decoded.blocks.elements {
+            assert_eq!(row.block, data.blocks.elements[row.pos.x as usize].block);
+        }
+    }
     #[test]
     fn named_litematica_keeps_output_title_and_real_statistics() {
         let data = fixture(&["minecraft:stone", "minecraft:dirt"]);

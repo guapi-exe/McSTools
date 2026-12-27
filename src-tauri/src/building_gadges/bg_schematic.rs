@@ -429,8 +429,47 @@ impl<'a> BgSchematic<'a> {
                     blocks.len(),
                 )?;
                 limits.validate_palette_len(block_state_map.len())?;
-                let mut palette: Vec<Option<Arc<BlockData>>> = vec![None; block_state_map.len()];
+                let mut palette = BTreeMap::new();
+                for (offset, value) in block_state_map.iter().enumerate() {
+                    let Compound(entry) = value else {
+                        return Err(SchematicError::InvalidFormat(
+                            "Expected Building Gadgets map entry",
+                        ));
+                    };
+                    let slot = match entry.get("mapSlot") {
+                        Some(Value::Short(slot)) => *slot as i32,
+                        Some(Value::Int(slot)) => *slot,
+                        None => offset as i32 + 1,
+                        _ => {
+                            return Err(SchematicError::InvalidFormat(
+                                "Invalid Building Gadgets map slot",
+                            ));
+                        }
+                    };
+                    let state = entry.get_compound("mapState")?;
+                    let name = Arc::from(state.get_str("Name")?.as_str());
+                    let mut properties = BTreeMap::new();
+                    if let Some(Compound(props)) = state.get("Properties") {
+                        for (key, value) in props {
+                            if let Value::String(s) = value {
+                                properties.insert(Arc::from(key.as_str()), Arc::from(s.as_str()));
+                            }
+                        }
+                    }
+                    let block = super::legacy_states::decode(BlockData {
+                        id: BlockId { name },
+                        properties,
+                    });
+                    if !(1..=32767).contains(&slot) || palette.insert(slot, block).is_some() {
+                        return Err(SchematicError::InvalidFormat(
+                            "Invalid or duplicate Building Gadgets map slot",
+                        ));
+                    }
+                }
                 for (index, pos_raw) in blocks.iter().zip(pos_int_array.iter()) {
+                    if *index == 0 && *pos_raw == 0 {
+                        continue;
+                    } // Empty padding from earlier McSTools exports.
                     let abs_pos = int_to_rel_pos(start_pos, *pos_raw);
                     let rel_pos = BlockPos {
                         x: abs_pos.x.checked_sub(start_pos.x).ok_or(
@@ -444,13 +483,10 @@ impl<'a> BgSchematic<'a> {
                         )?,
                     };
 
-                    let state_index = index
-                        .checked_sub(1)
-                        .and_then(|value| usize::try_from(value).ok())
-                        .ok_or(SchematicError::InvalidFormat(
-                            "Building Gadgets state index must be positive",
-                        ))?;
-                    if let Some(Some(block)) = palette.get(state_index) {
+                    let block = palette.get(index).ok_or(SchematicError::InvalidFormat(
+                        "Unknown Building Gadgets map slot",
+                    ))?;
+                    if limits.should_retain_block(block) {
                         limits.push_block(
                             &mut block_list,
                             rel_pos.x,
@@ -458,46 +494,7 @@ impl<'a> BgSchematic<'a> {
                             rel_pos.z,
                             block,
                         )?;
-                        continue;
                     }
-                    let state_value = block_state_map.get(state_index).ok_or_else(|| {
-                        SchematicError::InvalidFormat("State index out of bounds")
-                    })?;
-
-                    let Compound(state_nbt) = state_value else {
-                        return Err(SchematicError::InvalidFormat(
-                            "Expected Compound tag for block state",
-                        ));
-                    };
-                    let map_state = state_nbt.get_compound("mapState")?;
-                    let name = map_state
-                        .get("Name")
-                        .and_then(Value::as_str)
-                        .map(|s| Arc::from(s))
-                        .unwrap_or_else(|| Arc::from("minecraft:air"));
-
-                    let mut properties = BTreeMap::new();
-                    if let Some(Compound(prop_map)) = map_state.get("Properties") {
-                        for (k, v) in prop_map {
-                            if let Value::String(s) = v {
-                                properties.insert(Arc::from(k.as_str()), Arc::from(s.as_str()));
-                            }
-                        }
-                    }
-                    let block = Arc::new(BlockData {
-                        id: BlockId { name },
-                        properties,
-                    });
-                    if limits.should_retain_block(&block) {
-                        limits.push_block(
-                            &mut block_list,
-                            rel_pos.x,
-                            rel_pos.y,
-                            rel_pos.z,
-                            &block,
-                        )?;
-                    }
-                    palette[state_index] = Some(block);
                 }
                 blocks.len()
             }

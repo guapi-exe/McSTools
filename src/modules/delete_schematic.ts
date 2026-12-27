@@ -1,5 +1,6 @@
 import {invoke} from "@tauri-apps/api/core";
 import {toast} from "./others.ts";
+export const deleteSchematics = (ids: number[]) => invoke<number>('delete_schematics', {ids})
 export const delete_schematic = async (
     id: number
 ): Promise<boolean> => {
@@ -14,6 +15,6 @@ export const delete_schematic = async (
         toast.error(`发生了一个错误:${error}`, {
             timeout: 3000
         });
-        throw new Error(`获取原理图失败: ${error}`);
+        throw new Error(`删除蓝图失败: ${error}`);
     }
 }

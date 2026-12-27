@@ -6,6 +6,7 @@ use fastnbt::Value::Compound;
 
 use crate::be_schematic::bedrock_map::bedrock_map;
 use crate::be_schematic::le_reader::read_nbt_le::load_nbt_le_with_limits;
+use crate::be_schematic::neighbors;
 use crate::utils::block_state_pos_list::{BlockData, BlockId, BlockPos, BlockStatePosList};
 use crate::utils::entities::EntitiesList;
 use crate::utils::extend_value::NbtExt;
@@ -245,6 +246,8 @@ impl BESchematic {
             ));
         }
         let mut blocks = BlockStatePosList::default();
+        let kinds: Vec<_> = palette.iter().map(|b| neighbors::kind(b)).collect();
+        let mut variants = neighbors::Variants::default();
         let mut wet_palette: Vec<Option<Arc<BlockData>>> = vec![None; palette.len()];
         // Merge both layers at the same index, before air compaction. This
         // preserves water-only cells without allocating a second block list or
@@ -288,12 +291,37 @@ impl BESchematic {
             };
             if let Some(block) = merged {
                 let pos = Self::index_to_pos(index as i64, &size);
+                let kind = kinds
+                    .get(primary_id as usize)
+                    .copied()
+                    .unwrap_or(neighbors::Kind::Other);
+                let block = if kind == neighbors::Kind::Other {
+                    block
+                } else {
+                    // Look up neighbors from the original primary layer. Bounds are
+                    // checked per axis so the last Z cell cannot wrap into the next row.
+                    let nearby = |dir: usize, dy: i32| {
+                        let (dx, dz) = neighbors::OFFSETS.get(dir).copied().unwrap_or((0, 0));
+                        let (x, y, z) = (pos.x + dx, pos.y + dy, pos.z + dz);
+                        if !(0..size.width).contains(&x)
+                            || !(0..size.height).contains(&y)
+                            || !(0..size.length).contains(&z)
+                        {
+                            return None;
+                        }
+                        let i = (x as usize * size.height as usize + y as usize)
+                            * size.length as usize
+                            + z as usize;
+                        let id = primary.get(i).ok()?;
+                        palette.get(id as usize).map(AsRef::as_ref)
+                    };
+                    variants.resolve(primary_id, block, kind, &nearby)
+                };
                 limits.push_block(&mut blocks, pos.x, pos.y, pos.z, block)?;
             }
         }
-        let block_list = blocks;
-
-        let tile_entities = self.parse_block_position_data(structure, &size)?;
+        let mut tile_entities = self.parse_block_position_data(structure, &size)?;
+        restore_block_entities(&mut blocks, &mut tile_entities);
         let entities = structure
             .get("entities")
             .and_then(|value| match value {
@@ -303,12 +331,7 @@ impl BESchematic {
             .map(|entries| EntitiesList::from_nbt(entries, 5))
             .transpose()?
             .unwrap_or_default();
-        Ok(SchematicData::new(
-            block_list,
-            tile_entities,
-            entities,
-            size,
-        ))
+        Ok(SchematicData::new(blocks, tile_entities, entities, size))
     }
 
     fn parse_block_position_data(
@@ -396,6 +419,77 @@ impl BESchematic {
             z: z as i32,
         }
     }
+}
+
+fn restore_block_entities(blocks: &mut BlockStatePosList, tiles: &mut TileEntitiesList) {
+    let mut potted = HashMap::new();
+    tiles.elements.retain_mut(|tile| {
+        let Compound(tags) = &mut tile.nbt else {
+            return true;
+        };
+        let Some(Value::String(id)) = tags.get_mut("id") else {
+            return true;
+        };
+        match id.as_str() {
+            "BlastFurnace" => *id = "minecraft:blast_furnace".into(),
+            "Smoker" => *id = "minecraft:smoker".into(),
+            "Furnace" => *id = "minecraft:furnace".into(),
+            "Comparator" => *id = "minecraft:comparator".into(),
+            "Bell" => *id = "minecraft:bell".into(),
+            "FlowerPot" | "minecraft:flower_pot" => {
+                // NumericArray iteration keeps XYZ order even with air compaction.
+                let pos = tile.pos;
+                let Ok(index) = blocks
+                    .elements
+                    .binary_search_by_key(&(pos.x, pos.y, pos.z), |r| (r.pos.x, r.pos.y, r.pos.z))
+                else {
+                    return true;
+                };
+                let target = &mut blocks.elements[index].block;
+                if target.id.name.as_ref() != "minecraft:flower_pot" {
+                    return true;
+                }
+                let Some(plant) = tags.get("PlantBlock") else {
+                    return true;
+                };
+                let Ok(plant) = BESchematic::parse_palette_entry(plant) else {
+                    return true;
+                };
+                let Some(name) = plant.id.name.strip_prefix("minecraft:") else {
+                    return true;
+                };
+                let name = match name {
+                    "azalea" => "azalea_bush",
+                    "flowering_azalea" => "flowering_azalea_bush",
+                    other => other,
+                };
+                let plant = potted.entry(plant.id.name.clone()).or_insert_with(|| {
+                    let block = BlockData {
+                        id: BlockId {
+                            name: Arc::from(format!("minecraft:potted_{name}")),
+                        },
+                        properties: BTreeMap::new(),
+                    };
+                    bedrock_map()
+                        .to_bedrock(&block)
+                        .filter(|be| be.id.name.as_ref() == "minecraft:flower_pot")
+                        .map(|_| Arc::new(block))
+                });
+                if let Some(plant) = plant {
+                    *target = plant.clone();
+                    // Known pots are ordinary Java blocks, not block entities.
+                    return tags.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "id" | "x" | "y" | "z" | "isMovable" | "PlantBlock"
+                        )
+                    });
+                }
+            }
+            _ => {}
+        }
+        true
+    });
 }
 
 fn numeric_value(value: &Value) -> Option<i32> {

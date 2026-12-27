@@ -287,6 +287,21 @@
         noChartData: '暫無資料可供圖表展示'
     },
     toolsThreeD: {
+      orbitMode: '環繞視角，點選切換至自由移動',
+      flyMode: '自由移動，點選切換至環繞視角',
+      preview: '結構預覽',
+      fitView: '符合視窗',
+      isometricView: '等距視圖',
+      focusSelection: '聚焦選區',
+      grid: '參考格線',
+      searchMaterials: '搜尋材料名稱或 ID',
+      noMaterials: '無相符材料',
+      slice_all: '全部',
+      slice_range: '逐層',
+      slice_single: '單層',
+      previousLayer: '上一層',
+      nextLayer: '下一層',
+      exportMenu: '匯出',
         largeSizeSingleLayer: '藍圖尺寸過大，已預設啟用單層顯示',
         error: '發生了一個錯誤: {error}',
         currentLayer: '當前層',
@@ -460,7 +475,7 @@
         },
         theme: {
             title: '跟隨主題',
-            autoTheme: '啟用系統跟隨（頁面主題將跟隨 Windows 主題變化）'
+            autoTheme: '跟隨系統主題'
         },
         resources: {
             title: '資源檔案',

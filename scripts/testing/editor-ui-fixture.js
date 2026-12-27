@@ -30,11 +30,12 @@
       const modern = [{id: 1343, name: '1.12.2'}, {id: 3465, name: '1.20.1'}, {id: 4671, name: '1.21.11'}];
       return [
         {id: 2, name: 'Litematica', extension: 'litematic', subtypes: [{id: 6, name: 'v6', versions: modern}, {id: 7, name: 'v7', versions: modern}]},
-        {id: 3, name: 'WorldEdit', extension: 'schem', subtypes: [{id: 0, name: 'Sponge v2', versions: modern}, {id: 1, name: 'Sponge v3', versions: modern}]},
+        {id: 3, name: 'WorldEdit', extension: 'schem', subtypes: [{id: 1, name: 'Sponge v3', versions: modern}, {id: 0, name: 'Sponge v2', versions: modern}]},
         {id: 6, name: 'MCEdit', extension: 'schematic', subtypes: [{id: -1, name: 'MCEdit / Alpha', versions: [{id: 5, name: '1.7.10'}, {id: 1343, name: '1.12.2'}]}]},
         {id: 1, name: 'Create / Vanilla', extension: 'nbt', subtypes: [{id: -1, name: 'Java Structure', versions: modern}]},
         {id: 4, name: 'Building Gadgets', extension: 'json', subtypes: [0, 1, 2].map(id => ({id, name: `v${id + 1}`, versions: modern}))},
         {id: 5, name: 'Bedrock', extension: 'mcstructure', subtypes: [{id: -1, name: 'BE Structure', versions: []}]},
+        {id: 7, name: 'Axiom', extension: 'bp', subtypes: [{id: -1, name: 'Blueprint v2', versions: modern.filter(v => v.id >= 3465)}]},
       ];
     }
     if (command === 'plan_blueprint_export') {
@@ -69,7 +70,7 @@
           output: {data_version: o.format === 5 ? null : o.targetDataVersion ?? fixture.sourceDataVersion,
             game_version: o.format === 5 ? null : o.targetDataVersion === 5 ? '1.7.10' : '1.20.2', format_version: o.subtype}};
       }
-      return {canceled: false, filename: 'fixture_copy.' + ({2: 'litematic', 3: 'schem', 6: 'schematic', 1: 'nbt', 4: 'json', 5: 'mcstructure'}[args.options.format]),
+      return {canceled: false, filename: 'fixture_copy.' + ({2: 'litematic', 3: 'schem', 6: 'schematic', 1: 'nbt', 4: 'json', 5: 'mcstructure', 7: 'bp'}[args.options.format]),
         bytes: 1234, destination: args.destination};
     }
     if (command === 'plugin:path|resolve_directory') return '/src-tauri/' + (args.path || '');
@@ -79,7 +80,7 @@
     if (command === 'get_schematic') return fixture.source;
     if (command === 'get_schematic_convert_data') {
       const schematics = {Litematic: {'-1': {has: true, size: '1000', version: 0, output: null}}};
-      const names = {1: 'Create', 2: 'Litematic', 3: 'We', 4: 'Bg', 5: 'Be', 6: 'McEdit'};
+      const names = {1: 'Create', 2: 'Litematic', 3: 'We', 4: 'Bg', 5: 'Be', 6: 'McEdit', 7: 'Axiom'};
       for (const [key, value] of Object.entries(fixture.conversions)) {
         const [format, subtype] = key.split(':');
         (schematics[names[format]] ??= {})[subtype] = value;

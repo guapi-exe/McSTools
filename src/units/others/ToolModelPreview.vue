@@ -146,26 +146,26 @@ onBeforeUnmount(() => { disposed = true; active = false; releaseRenderer() })
 </script>
 
 <template>
-  <section class="model-preview rounded-lg border" :aria-label="$t('desktop.modelRegion')">
-    <div class="d-flex align-center flex-wrap ga-2 pa-2 preview-toolbar">
+  <section class="model-preview" :aria-label="$t('desktop.modelRegion')">
+    <div class="generator-bar preview-toolbar">
+      <slot name="mode"/>
+      <v-spacer/>
       <v-btn-toggle v-model="view" mandatory density="compact" variant="text" color="primary" :aria-label="$t('desktop.previewAngle')">
         <v-btn value="free">{{ $t('desktop.free') }}</v-btn><v-btn value="front">{{ $t('desktop.front') }}</v-btn><v-btn value="side">{{ $t('desktop.side') }}</v-btn><v-btn value="top">{{ $t('desktop.top') }}</v-btn>
       </v-btn-toggle>
-      <v-spacer/><v-btn icon="mdi-fit-to-screen-outline" variant="text" size="small" :aria-label="$t('desktop.fitPreview')" @click="fit"/>
+      <v-btn icon="mdi-fit-to-screen-outline" variant="text" size="small" :title="$t('desktop.fitPreview')" :aria-label="$t('desktop.fitPreview')" @click="fit"/>
     </div>
     <div ref="host" class="model-preview-stage">
       <div v-if="!hasContent" class="preview-message text-medium-emphasis"><v-icon icon="mdi-cube-scan" size="48"/><p>{{ mode === 'source' ? $t('desktop.sourceEmpty') : $t('desktop.blocksEmpty') }}</p></div>
       <div v-if="building" class="preview-message"><v-progress-circular indeterminate color="primary"/><p>{{ $t('desktop.surfaceBuilding') }}</p></div>
       <div v-if="error" class="preview-message"><v-alert type="warning" variant="tonal">{{ error }}</v-alert></div>
     </div>
-    <div class="text-caption text-medium-emphasis px-3 py-2">{{ $t('desktop.modelPreviewNote') }}</div>
   </section>
 </template>
 
 <style scoped>
-.model-preview { overflow: hidden; background: rgb(var(--v-theme-surface)); }
-.preview-toolbar { border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity)); }
-.model-preview-stage { position: relative; min-height: 340px; height: clamp(340px, 57vh, 720px); background: rgba(var(--v-theme-on-surface), .035); }
+.model-preview { overflow: hidden; flex: 1; display: flex; flex-direction: column; min-height: 210px; }
+.model-preview-stage { position: relative; min-height: 0; flex: 1; background: var(--ui-canvas); }
 .model-preview-stage :deep(canvas) { width: 100%; height: 100%; display: block; touch-action: none; }
 .preview-message { position: absolute; inset: 0; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 1; pointer-events: none; }
 </style>

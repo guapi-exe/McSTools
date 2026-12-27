@@ -11,27 +11,19 @@ const getExtensions = (type: number): string[] => {
         case 4: return ['json'];
         case 5: return ['mcstructure'];
         case 6: return ['schematic'];
+        case 7: return ['bp'];
         default: return ['unknown'];
     }
 };
 
-const ensureExtension = (name: string, type: number): string => {
-    const exts = getExtensions(type);
-    if (exts.length === 0) return name;
-
-    const expectedExt = `.${exts[0]}`;
-
-    if (name.toLowerCase().endsWith(expectedExt)) {
-        return name;
-    }
-
-    const lastDot = name.lastIndexOf('.');
-    if (lastDot !== -1) {
-        return name.slice(0, lastDot) + expectedExt;
-    }
-
-    return name + expectedExt;
-};
+export function ensureExtension(name: string, type: number): string {
+    // A display name may come from untrusted file metadata. Never let it
+    // redirect a batch copy outside the chosen directory or erase a version.
+    const base = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim()
+        .replace(/\.(?:nbt|schem|litematic|json|mcstructure|schematic|bp)$/i, '').replace(/[ .]+$/g, '')
+    const safe = base && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base) ? base : 'blueprint'
+    return Array.from(safe).slice(0, 80).join('') + '.' + getExtensions(type)[0]
+}
 export const copySchematic = async (
     id: number,
     sub: number,
@@ -102,26 +94,26 @@ export const batchExportSchematics = async (blueprints: {
             return;
         }
 
+        const taken = new Set<string>()
+        let exported = 0
         for (const bp of blueprints) {
-            const ext = getExtensions(bp.schematic_type)[0];
-            const fileName = `${bp.name}.${ext}`;
-            const targetPath = await join(dir as string, fileName);
-
+            const base = ensureExtension(bp.name, bp.schematic_type)
+            let filename = base
+            let suffix = 2
+            while (taken.has(filename.toLowerCase())) {
+                filename = base.replace(/\.[^.]+$/, ext => ` (${suffix++})${ext}`)
+            }
+            taken.add(filename.toLowerCase())
             try {
-                await copySchematicTo(
-                    bp.id,
-                    bp.sub_type,
-                    bp.version,
-                    bp.schematic_type,
-                    targetPath
-                );
-            } catch (e) {
-                //console.error(`导出失败: ${bp.name}`, e);
-                toast.error(`导出失败: ${bp.name}`, { timeout: 2000 });
+                const target = await join(dir as string, filename)
+                await copySchematicTo(bp.id, bp.sub_type, bp.version, bp.schematic_type, target)
+                exported++
+            } catch (error) {
+                if (exported === 0 && taken.size === 1) toast.error(`导出失败: ${bp.name} · ${error}`, {timeout: 3000})
             }
         }
-
-        toast.success(`已批量导出 ${blueprints.length} 个蓝图！`, { timeout: 3000 });
+        if (exported === blueprints.length) toast.success(`已批量导出 ${exported} 个蓝图！`)
+        else toast.warning(`已导出 ${exported} 个，失败 ${blueprints.length - exported} 个，请检查同名文件和目录权限。`)
     } catch (error) {
         console.error("批量导出失败:", error);
         toast.error(`批量导出失败: ${error}`, { timeout: 3000 });

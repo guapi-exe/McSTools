@@ -480,9 +480,17 @@ class StreamingObjWriter {
     const data = this.encoder.encode(`${this.lines.join('\n')}\n`);
     this.lines.length = 0;
     this.bufferedChars = 0;
-    const written = await this.file.write(data);
-    this.bytesWritten += written;
-    throwIfAborted(this.signal);
+    // Native file handles can complete a short write. Never discard the
+    // remaining vertices/faces, or spin on a handle that made no progress.
+    for (let offset = 0; offset < data.length;) {
+      const written = await this.file.write(data.subarray(offset));
+      if (!Number.isSafeInteger(written) || written <= 0 || written > data.length - offset) {
+        throw new Error('Incomplete OBJ write');
+      }
+      offset += written;
+      this.bytesWritten += written;
+      throwIfAborted(this.signal);
+    }
   }
 }
 

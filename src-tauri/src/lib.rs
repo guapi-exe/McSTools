@@ -1,4 +1,5 @@
 mod CMS;
+mod axiom;
 mod be_schematic;
 mod building_gadges;
 pub mod create;
@@ -11,6 +12,8 @@ pub mod modules;
 mod split_schematic;
 pub mod utils;
 mod word_edit;
+#[cfg(test)]
+mod schematic_fixtures;
 
 use crate::database::db_control;
 use crate::mcedit::legacy_map::get_legacy_block_versions;
@@ -25,7 +28,8 @@ use data_files::{config, config::get_config, config::update_config, files::FileM
 use database::db_apis::logs_api::{add_logs, get_logs};
 use database::db_apis::schematic_data_api::{get_schematic_requirements, get_unique_block};
 use database::db_apis::schematics_api::{
-    add_schematic, count_schematics, get_distinct_game_versions, get_schematic, get_schematics,
+    add_schematic, count_schematics, get_distinct_game_versions, get_schematic,
+    get_schematic_category_counts, get_schematics,
 };
 use database::db_apis::user_api::{
     get_user_classification, get_user_data, update_user_classification_tauri,
@@ -43,7 +47,7 @@ use modules::generated_blueprint::{GeneratedBlueprintState, stage_generated_blue
 use modules::blueprint_batch::{BlueprintBatchState, create_blueprint_batch, get_blueprint_batch, cancel_blueprint_batch, release_blueprint_batch, remove_blueprint_batch_items, pick_blueprint_batch_files, add_blueprint_batch_file, convert_blueprint_batch_item, save_blueprint_batch_results};
 use modules::replace::schematic_replacement;
 use modules::schematic::{
-    copy_schematic, delete_schematic, encode_uploaded_schematic, get_schematic_data,
+    copy_schematic, delete_schematic, delete_schematics, encode_uploaded_schematic, get_schematic_data,
     get_schematic_preview_data, get_schematic_str, save_snbt,
     update_schematic_classification_tauri, update_schematic_game_version_tauri,
     update_schematic_name_description,
@@ -96,7 +100,9 @@ pub fn run() {
             save_snbt,
             open_dev,
             encode_uploaded_schematic,
+            modules::mod_assets::read_mod_assets,
             count_schematics,
+            get_schematic_category_counts,
             get_distinct_game_versions,
             create_map_art,
             create_map_art_from_pixels,
@@ -106,6 +112,7 @@ pub fn run() {
             get_user_classification,
             copy_schematic,
             delete_schematic,
+            delete_schematics,
             add_logs,
             schematic_split,
             schematic_replacement,

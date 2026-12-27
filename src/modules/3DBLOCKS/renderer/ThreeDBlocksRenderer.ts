@@ -2,6 +2,7 @@ import { mat4 } from 'gl-matrix';
 import type { BlockWorld } from '../core/BlockWorld';
 import { chunkDistance, chunkKey } from '../core/chunk';
 import { PerfMonitor } from '../runtime/PerfMonitor';
+import { VIEW_FOV } from '../runtime/viewPresets';
 import type {
   GLContext,
   RendererStats,
@@ -203,6 +204,13 @@ export class ThreeDBlocksRenderer {
     await this.updateStructureBuffersProgressiveAsync(undefined, blocksPerSlice, signal, onProgress);
   }
 
+  // Keep the last complete slice on screen while its replacement is built.
+  async setLayerView(world: BlockWorld, chunks: Vec3[], blocksPerSlice: number, signal: AbortSignal) {
+    this.builder.setWorld(world);
+    await this.updateStructureBuffersAsync(chunks, blocksPerSlice, signal);
+    this.world = world;
+  }
+
   updateStructureBuffers(chunkPositions?: Vec3[]) {
     this.perf.measure('buildMs', () => {
       this.applyBuildResults(this.builder.buildChunks(chunkPositions), chunkPositions);
@@ -266,22 +274,32 @@ export class ThreeDBlocksRenderer {
     if (this.uView) this.gl.uniformMatrix4fv(this.uView, false, view);
     if (this.uProj) this.gl.uniformMatrix4fv(this.uProj, false, this.projMatrix);
 
+    const translucent: Array<{ mesh: GpuMesh; depth: number }> = [];
     for (const record of visibleRecords) {
-      if (record.solidData) {
-        const hadGpuMesh = this.recordHasGpuMesh(record);
-        record.solidMesh ??= new GpuMesh(this.gl, record.solidData);
-        if (!hadGpuMesh && this.recordHasGpuMesh(record)) this.gpuChunkCount += 1;
+      if (record.solidData || record.transparentData) {
+        this.uploadChunk(record);
+        this.gpuChunkCount += 1;
+      }
+      if (record.solidMesh) {
         record.solidMesh.draw(this.attributes);
         drawCalls += 1;
       }
+      if (record.transparentMesh) {
+        // Chunk centres share a translation and scale in view-space Z.
+        const [x, y, z] = record.pos;
+        translucent.push({mesh: record.transparentMesh, depth: view[2] * x + view[6] * y + view[10] * z});
+      }
     }
-    for (const record of visibleRecords) {
-      if (record.transparentData) {
-        const hadGpuMesh = this.recordHasGpuMesh(record);
-        record.transparentMesh ??= new GpuMesh(this.gl, record.transparentData);
-        if (!hadGpuMesh && this.recordHasGpuMesh(record)) this.gpuChunkCount += 1;
-        record.transparentMesh.draw(this.attributes);
-        drawCalls += 1;
+    if (translucent.length) {
+      translucent.sort((a, b) => a.depth - b.depth);
+      this.gl.depthMask(false);
+      try {
+        for (const {mesh} of translucent) {
+          mesh.draw(this.attributes);
+          drawCalls += 1;
+        }
+      } finally {
+        this.gl.depthMask(true);
       }
     }
 
@@ -359,6 +377,14 @@ export class ThreeDBlocksRenderer {
 
   private applyBuildResult(result: ChunkBuildResult) {
     const key = chunkKey(result.chunkPos);
+    const record: ChunkRecord = {
+      pos: result.chunkPos,
+      solidData: result.solid,
+      transparentData: result.transparent,
+      triangleCount: result.triangleCount,
+    };
+    if (!this.lazyUpload) this.uploadChunk(record);
+
     const old = this.chunkRecords.get(key);
     if (old) {
       this.totalTriangles -= old.triangleCount;
@@ -367,19 +393,7 @@ export class ThreeDBlocksRenderer {
       old.transparentMesh?.dispose();
     }
 
-    const record: ChunkRecord = {
-      pos: result.chunkPos,
-      solidData: result.solid,
-      transparentData: result.transparent,
-      triangleCount: result.triangleCount,
-    };
-
-    if (!this.lazyUpload) {
-      if (record.solidData) record.solidMesh = new GpuMesh(this.gl, record.solidData);
-      if (record.transparentData) record.transparentMesh = new GpuMesh(this.gl, record.transparentData);
-    }
-
-    if (record.solidData || record.transparentData) {
+    if (result.solid || result.transparent) {
       this.chunkRecords.set(key, record);
       this.totalTriangles += record.triangleCount;
       if (this.recordHasGpuMesh(record)) this.gpuChunkCount += 1;
@@ -403,14 +417,23 @@ export class ThreeDBlocksRenderer {
     return !!(record.solidMesh || record.transparentMesh);
   }
 
+  private uploadChunk(record: ChunkRecord) {
+    const solid = record.solidData ? new GpuMesh(this.gl, record.solidData) : undefined;
+    try {
+      if (record.transparentData) record.transparentMesh = new GpuMesh(this.gl, record.transparentData);
+    } catch (error) {
+      solid?.dispose();
+      throw error;
+    }
+    record.solidMesh = solid;
+    // bufferData copied the arrays. Future frames draw from these GPU buffers.
+    record.solidData = undefined;
+    record.transparentData = undefined;
+  }
+
   private getVisibleRecords(view: mat4) {
-    const useFrustumCulling = !Number.isFinite(this.renderDistanceChunks);
-    const planes = useFrustumCulling
-      ? (() => {
-        mat4.multiply(this.viewProjMatrix, this.projMatrix, view);
-        return this.extractFrustumPlanes(this.viewProjMatrix);
-      })()
-      : null;
+    mat4.multiply(this.viewProjMatrix, this.projMatrix, view);
+    const planes = this.extractFrustumPlanes(this.viewProjMatrix);
 
     let cameraChunk: Vec3 | null = null;
     if (Number.isFinite(this.renderDistanceChunks)) {
@@ -425,7 +448,7 @@ export class ThreeDBlocksRenderer {
     const visible: ChunkRecord[] = [];
     for (const record of this.chunkRecords.values()) {
       if (cameraChunk && chunkDistance(record.pos, cameraChunk) > this.renderDistanceChunks) continue;
-      if (planes && !this.isChunkInFrustum(record.pos, planes)) continue;
+      if (!this.isChunkInFrustum(record.pos, planes)) continue;
       visible.push(record);
     }
     return visible;
@@ -526,7 +549,8 @@ export class ThreeDBlocksRenderer {
     this.projectionPixelRatio = pixelRatio;
     this.gl.viewport(0, 0, canvas.width, canvas.height);
     const maxSize = Math.max(...this.world.getSize());
-    mat4.perspective(this.projMatrix, 70 * Math.PI / 180, width / height, 0.1, Math.max(500, maxSize * 8));
+    const far = Math.max(500, maxSize * Math.max(12, 2 * height / width));
+    mat4.perspective(this.projMatrix, VIEW_FOV, width / height, 0.1, far);
   }
 
   private updatePerfStats() {

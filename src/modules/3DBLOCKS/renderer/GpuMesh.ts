@@ -44,6 +44,7 @@ export class GpuMesh {
     this.vertexBuffer ??= gl.createBuffer() ?? undefined;
     this.indexBuffer ??= gl.createBuffer() ?? undefined;
     if (!this.vertexBuffer || !this.indexBuffer) {
+      this.dispose();
       throw new Error('3DBLOCKS failed to create mesh buffers');
     }
 

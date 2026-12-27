@@ -6,6 +6,7 @@ import { toast } from './others.ts';
 
 const GITHUB_RAW_BASE = 'https://ghcr.mcschematic.top/https://raw.githubusercontent.com/guapi-exe/mcstools_resources/master';
 const RESOURCES_JSON_URL = `${GITHUB_RAW_BASE}/resources.json`;
+const validKey = (id:string) => /^[a-z0-9_-][a-z0-9._-]{0,63}$/.test(id) && !id.endsWith('.') && !['constructor','__proto__','prototype'].includes(id);
 
 /**
  * 远程资源配置接口
@@ -48,6 +49,7 @@ export interface ResourceItem {
 }
 
 export const resourceList = ref<ResourceItem[]>([]);
+export const remoteUnavailable = ref(false);
 export const isLoadingResources = ref(false);
 export const downloadingResources = ref<Set<string>>(new Set());
 
@@ -66,7 +68,7 @@ export async function fetchRemoteResources(): Promise<Record<string, RemoteResou
         }
 
         const data = await response.json() as Record<string, RemoteResourceConfig>;
-        return data;
+        return Object.fromEntries(Object.entries(data).filter(([key,pack])=> validKey(key) && pack?.namespace === key));
     } catch (error) {
         console.error('Failed to fetch remote resources:', error);
         throw error;
@@ -103,12 +105,13 @@ export async function getLocalResources(): Promise<Record<string, LocalResourceC
 
 export async function loadResourceList(): Promise<void> {
     isLoadingResources.value = true;
+    remoteUnavailable.value = false;
     
     try {
         const [remoteResources, localResources] = await Promise.all([
             fetchRemoteResources().catch(err => {
                 console.error('Failed to fetch remote resources:', err);
-                toast.error('获取远程资源列表失败，请检查网络连接');
+                remoteUnavailable.value = true;
                 return {} as Record<string, RemoteResourceConfig>;
             }),
             getLocalResources()
@@ -191,6 +194,7 @@ async function downloadFile(url: string): Promise<Uint8Array> {
 }
 
 export async function downloadResource(resourceKey: string): Promise<boolean> {
+    if (!validKey(resourceKey)) return false;
     if (downloadingResources.value.has(resourceKey)) {
         toast.warning('该资源正在下载中...');
         return false;
@@ -212,45 +216,43 @@ export async function downloadResource(resourceKey: string): Promise<boolean> {
     try {
         const resourcePath = await resolveResource('data/resource/');
         const modPath = await join(resourcePath, resourceKey);
-        
-        const dirs = [
-            modPath,
-            await join(modPath, 'assets'),
-            await join(modPath, 'assets/block_definition'),
-            await join(modPath, 'assets/model'),
-            await join(modPath, 'assets/atlas'),
-            await join(modPath, 'assets/opaque'),
-            await join(modPath, 'icons')
-        ];
-        
-        for (const dir of dirs) {
-            try {
-                await mkdir(dir, { recursive: true });
-            } catch (e) {
+        // Finish and validate the download before touching an installed pack.
+        const files = new Map<string,Uint8Array>();
+        let next = 0, finished = 0;
+        const worker = async () => {
+            while (next < RESOURCE_FILES.length) {
+                const path = RESOURCE_FILES[next++];
+                try {
+                    const bytes = await downloadFile(`${GITHUB_RAW_BASE}/${resourceKey}/${path}`);
+                    if (path.endsWith('.json')) {
+                        const json = JSON.parse(new TextDecoder().decode(bytes));
+                        if (path === 'config.json' && json?.namespace !== resourceKey) throw new Error('Invalid namespace');
+                    } else if (bytes.length < 24 || new DataView(bytes.buffer,bytes.byteOffset).getUint32(0) !== 0x89504e47) {
+                        throw new Error('Invalid PNG');
+                    }
+                    files.set(path, bytes);
+                } catch (error) {
+                    if (!path.startsWith('icons/') && path !== 'icon.png') throw error;
+                }
+                updateProgress(Math.round(++finished * 90 / RESOURCE_FILES.length));
             }
+        };
+        const completed = await Promise.allSettled([worker(),worker(),worker()]);
+        for (const task of completed) if (task.status === 'rejected') throw task.reason;
+        if (!files.has('icons/data.min.json') || !files.has('icons/atlas.png')) {
+            files.delete('icons/data.min.json'); files.delete('icons/atlas.png');
         }
-        
-        const totalFiles = RESOURCE_FILES.length;
-        let downloadedFiles = 0;
-        
-        for (const filePath of RESOURCE_FILES) {
-            const url = `${GITHUB_RAW_BASE}/${resourceKey}/${filePath}`;
-            const localPath = await join(modPath, filePath);
-            
-            try {
-                console.log(`Downloading: ${url}`);
-                const data = await downloadFile(url);
-                await writeFile(localPath, data);
-                
-                downloadedFiles++;
-                updateProgress(Math.round((downloadedFiles / totalFiles) * 100));
-            } catch (err) {
-                console.warn(`Failed to download ${filePath}:`, err);
-                downloadedFiles++;
-                updateProgress(Math.round((downloadedFiles / totalFiles) * 100));
-            }
+        await mkdir(modPath, {recursive:true});
+        for (const dir of ['assets/block_definition','assets/model','assets/atlas','assets/opaque','icons']) {
+            await mkdir(await join(modPath,dir),{recursive:true});
         }
-        
+        // Publish the version marker last, so an interrupted update remains retriable.
+        for (const [path,bytes] of files) if (path !== 'config.json') await writeFile(await join(modPath,path),bytes);
+        await writeFile(await join(modPath,'config.json'),files.get('config.json')!);
+        const staleIcon = iconUrlCache.get(resourceKey);
+        if (staleIcon) URL.revokeObjectURL(staleIcon);
+        iconUrlCache.delete(resourceKey);
+        updateProgress(100);
         toast.success(`资源 ${resourceKey} 下载完成！`);
         
         downloadingResources.value.delete(resourceKey);
@@ -330,6 +332,7 @@ export function getRemoteIconUrl(resourceKey: string): string {
 }
 
 export async function deleteResource(resourceKey: string): Promise<boolean> {
+    if (!validKey(resourceKey) || resourceKey === 'minecraft' || downloadingResources.value.has(resourceKey)) return false;
     try {
         const modPath = await resolveResource(`data/resource/${resourceKey}`);
         

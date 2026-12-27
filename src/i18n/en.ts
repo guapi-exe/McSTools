@@ -281,6 +281,21 @@ export default {
     noChartData: 'No data available for chart'
   },
   toolsThreeD: {
+    orbitMode: 'Orbit camera · switch to free look',
+    flyMode: 'Free look · switch to orbit',
+    preview: 'Structure preview',
+    fitView: 'Fit view',
+    isometricView: 'Isometric view',
+    focusSelection: 'Focus selection',
+    grid: 'Guide grid',
+    searchMaterials: 'Search materials by name or ID',
+    noMaterials: 'No matching materials',
+    slice_all: 'All',
+    slice_range: 'Up to layer',
+    slice_single: 'Single layer',
+    previousLayer: 'Previous layer',
+    nextLayer: 'Next layer',
+    exportMenu: 'Export',
     largeSizeSingleLayer: 'Schematic is too large, single layer view enabled by default',
     error: 'An error occurred: {error}',
     currentLayer: 'Current Layer',
@@ -417,7 +432,7 @@ export default {
     },
     theme: {
       title: 'Theme Follow',
-      autoTheme: 'Enable System Theme Follow (Page theme will follow Windows theme changes)'
+      autoTheme: 'Follow system theme'
     },
     resources: {
       title: 'Resource Files',

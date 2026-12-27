@@ -24,7 +24,7 @@ test('fixed-height virtual window is bounded after search, scrolling, hiding and
 });
 
 test('batch inputs reject unsupported, oversized and malformed metadata before reading',async()=>{
-  for(const name of ['x.litematic','x.SCHEM','x.schematic','x.nbt','x.mcstructure','x.json','x.ZIP'])assert.ok(batchFileAllowed(name));
+  for(const name of ['x.litematic','x.SCHEM','x.schematic','x.nbt','x.mcstructure','x.json','x.ZIP','x.BP'])assert.ok(batchFileAllowed(name));
   for(const value of [{name:'x.exe',size:1},{name:'x.nbt',size:BATCH_INPUT_LIMIT+1},{name:'x.zip',size:BATCH_ARCHIVE_LIMIT+1},{name:'x.nbt',size:NaN},{name:'x.nbt',size:-1},{name:'x.nbt',size:.5},{name:'x.nbt',size:11}]){
     let read=false;
     await assert.rejects(batchFilePayload(1,{...value,arrayBuffer:async()=>{read=true;return new ArrayBuffer(0)}},10,new AbortController().signal));

@@ -145,6 +145,22 @@ impl FileManager {
         }
         Ok(schematic_dir)
     }
+
+    // Read-only check: do not recreate deleted directories, load a second
+    // blueprint into memory, or rely on just a name/hash for duplicate warnings.
+    pub(crate) fn matches_original(&self, id: i64, version: i32, subtype: i32, format: i32, bytes: &[u8]) -> bool {
+        use std::io::Read;
+        let Ok(extension) = crate::utils::blueprint_export::extension(format) else { return false };
+        let path = self.data_dir.join(format!("schematic-{id}/schematic_{version}.{subtype}.{format}.{extension}"));
+        let Ok(meta) = fs::symlink_metadata(&path) else { return false };
+        if !meta.is_file() || meta.len() != bytes.len() as u64 { return false }
+        let Ok(mut file) = File::open(path) else { return false };
+        let mut buffer = [0u8; 32768];
+        for chunk in bytes.chunks(buffer.len()) {
+            if file.read_exact(&mut buffer[..chunk.len()]).is_err() || &buffer[..chunk.len()] != chunk { return false }
+        }
+        matches!(file.read(&mut buffer[..1]), Ok(0))
+    }
     pub fn delete_schematic_dir(&self, id: i64) -> Result<()> {
         let target_dir = self.schematic_dir(id)?;
 
@@ -284,6 +300,15 @@ impl FileManager {
         compress: bool,
     ) -> Result<PathBuf> {
         let schematic_dir = self.schematic_dir(id)?;
+        if v_type == 7 {
+            let target = schematic_dir.join(format!("schematic_{version}.{sub_version}.7.bp"));
+            let bytes = crate::axiom::replace_body(&read_source_file(&target)?, data)?;
+            let mut temp = NamedTempFile::new_in(&schematic_dir)?;
+            temp.write_all(&bytes)?;
+            temp.as_file().sync_all()?;
+            temp.persist(&target)?;
+            return Ok(target);
+        }
 
         let file_ext = match v_type {
             1 => "nbt",
@@ -347,6 +372,9 @@ impl FileManager {
 
         crate::utils::snbt_scan::scan_snbt(data, &ParseLimits::default())?;
         let value: Value = fastsnbt::from_str(data)?;
+        if v_type == 7 {
+            return self.save_nbt_value(id, value, version, sub_version, v_type, true);
+        }
         let bytes = nbt_bytes(&value, v_type)?;
 
         if compress {
@@ -491,6 +519,7 @@ impl FileManager {
             4 => "json",
             5 => "mcstructure",
             6 => "schematic",
+            7 => "bp",
             _ => "unknown",
         };
         let filename = format!(
@@ -522,6 +551,10 @@ impl FileManager {
             ..ParseLimits::default()
         };
         let parsed: Result<Value, crate::utils::schematic_data::SchematicError> = match v_type {
+            7 => match crate::axiom::read_body(&data, &limits) {
+                Ok(body) => Ok(body),
+                Err(error) => Err(error.downcast()?),
+            },
             1 | 2 | 3 => read_gzip_java_nbt(&data, &limits),
             5 => {
                 crate::be_schematic::le_reader::read_nbt_le::load_nbt_le_with_limits(&data, &limits)
@@ -557,6 +590,7 @@ impl FileManager {
             4 => "json",
             5 => "mcstructure",
             6 => "schematic",
+            7 => "bp",
             _ => "unknown",
         };
         let filename = format!(
@@ -618,6 +652,7 @@ impl FileManager {
             SchematicType::We,
             SchematicType::Be,
             SchematicType::McEdit,
+            SchematicType::Axiom,
         ] {
             let mut version_map = HashMap::new();
 
@@ -742,6 +777,7 @@ impl FileManager {
             4 => "json",
             5 => "mcstructure",
             6 => "schematic",
+            7 => "bp",
             _ => "unknown",
         };
         let filename = format!(
@@ -753,6 +789,7 @@ impl FileManager {
         let data = read_source_file(&file_path)
             .with_context(|| format!("Unable to read blueprint file: {}", file_path.display()))?;
         match v_type {
+            7 => crate::axiom::parse(&data, &ParseLimits::default()),
             1 => {
                 let schematic = CreateSchematic::new_from_bytes(data)?;
                 Ok((
@@ -817,6 +854,7 @@ impl FileManager {
             2 => "litematic",
             3 => "schem",
             6 => "schematic",
+            7 => "bp",
             5 => "mcstructure",
             _ => "unknown",
         };
@@ -829,6 +867,7 @@ impl FileManager {
         let data = read_source_file(&file_path)
             .with_context(|| format!("Unable to read blueprint file: {}", file_path.display()))?;
         match v_type {
+            7 => crate::axiom::read_body(&data, &ParseLimits::default()),
             1 => {
                 let schematic = CreateSchematic::new_from_bytes(data)?;
                 Ok(schematic.nbt)
@@ -854,9 +893,10 @@ impl FileManager {
     }
 }
 
-fn nbt_bytes(data: &Value, v_type: i32) -> Result<Vec<u8>> {
-    if v_type == 6 {
-        // Legacy MCEdit schematics must use the root compound name "Schematic".
+pub(crate) fn nbt_bytes(data: &Value, v_type: i32) -> Result<Vec<u8>> {
+    // WorldEdit v2 and MCEdit use a named root; Sponge v3 instead has an
+    // unnamed root containing a nested compound called Schematic.
+    if v_type == 6 || (v_type == 3 && matches!(data, Value::Compound(map) if !map.contains_key("Schematic"))) {
         Ok(fastnbt::to_bytes_with_opts(
             data,
             fastnbt::SerOpts::new().root_name("Schematic"),

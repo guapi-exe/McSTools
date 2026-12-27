@@ -46,7 +46,8 @@ pub async fn schematic_split(
         let version = schematic.version;
         let sub_version = schematic.sub_type;
         let v_type = schematic.schematic_type;
-        let data = file_manager.get_schematic_data(schematic_id, version, sub_version, v_type)?;
+        let (data, source_version) =
+            file_manager.get_schematic_with_version(schematic_id, version, sub_version, v_type)?;
 
         let size = &data.size;
         let blocks = &data.blocks;
@@ -67,6 +68,17 @@ pub async fn schematic_split(
         {
             let schematic = SchematicData::new(blocks, tile_entities, entities, part_size.clone());
             let temp_file = match v_type {
+                7 => {
+                    let data_version =
+                        source_version.ok_or_else(|| anyhow!("请先为 Axiom 蓝图设置游戏版本"))?;
+                    let bytes = crate::axiom::encode(
+                        &schematic,
+                        data_version,
+                        &format!("schematic_part_{index}"),
+                    )?;
+                    results.push((index as i64, part_size, bytes));
+                    continue;
+                }
                 1 => {
                     let data = ToCreateSchematic::new(&schematic)?.create_schematic(false);
                     file_manager.save_nbt_value_temp(data, v_type, true)?

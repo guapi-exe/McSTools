@@ -5,7 +5,7 @@ use crate::database::{db_apis::schematics_api::find_schematic, db_control::Datab
 use crate::modules::{
     blueprint_editor::{BlueprintEditorState, export_snapshot},
     modules_data::convert_data::{ConversionOutput, Target},
-    schematic::encode_uploaded_schematic,
+    schematic::import_native,
 };
 use crate::utils::{
     blueprint_export::{self, ExportFormat, ExportOptions},
@@ -216,8 +216,8 @@ pub async fn plan_blueprint_export(
 }
 
 fn copy_filename(name: &str, extension: &str) -> String {
-    let stem = std::path::Path::new(name)
-        .file_stem()
+    let path = std::path::Path::new(name);
+    let stem = if super::batch_archive::supported(name) { path.file_stem() } else { path.file_name() }
         .and_then(|s| s.to_str())
         .unwrap_or("blueprint");
     let clean: String = stem
@@ -340,12 +340,10 @@ pub async fn save_blueprint_export(
                 destination: "converted",
             })
         } else {
-            tauri::async_runtime::block_on(encode_uploaded_schematic(
+            tauri::async_runtime::block_on(import_native(
                 app.clone(),
                 filename.clone(),
                 encoded,
-                false,
-                -1,
             ))
             .map_err(|e| anyhow::anyhow!(e))?;
             Ok(ExportResult {
@@ -366,6 +364,7 @@ mod tests {
     use super::*;
     #[test]
     fn copy_names_cannot_escape_or_replace_source() {
+        assert_eq!(copy_filename("桥梁 v1.2", "bp"), "桥梁 v1.2_copy.bp");
         assert_eq!(
             copy_filename("../chest.litematic", "schem"),
             "chest_copy.schem"

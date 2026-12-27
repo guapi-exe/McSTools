@@ -66,6 +66,13 @@ pub(crate) fn prepare_import(
     };
     let mut legacy_version_unknown = false;
     let (data, data_version) = match extension.as_str() {
+        "bp" => {
+            let (name, author) = crate::axiom::metadata(&bytes, &limits)?;
+            metadata.schematic_type = 7;
+            if !name.is_empty() { metadata.name = name; }
+            if !author.is_empty() { metadata.user = author; }
+            crate::axiom::parse(&bytes, &limits)?
+        }
         "nbt" => {
             let parsed = CreateSchematic::new_from_bytes(&bytes)?;
             metadata.schematic_type = 1;
@@ -142,6 +149,19 @@ pub(crate) fn prepare_import(
     })
 }
 
+pub(crate) fn duplicate_id(conn: &Connection, files: &FileManager, prepared: &PreparedImport) -> Result<Option<i64>> {
+    let s = &prepared.schematic;
+    let mut statement = conn.prepare("SELECT id, version, sub_type FROM schematics WHERE is_deleted = 0 AND type = ?1 AND sizes = ?2 ORDER BY id DESC")?;
+    let mut rows = statement.query(params![s.schematic_type, s.sizes])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        if files.matches_original(id, row.get(1)?, row.get(2)?, s.schematic_type, &prepared.bytes) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 fn append_history(
     previous: Option<&str>,
     entry: Value,
@@ -199,6 +219,18 @@ pub(crate) fn persist_import(
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![s.name, s.description, s.schematic_type, s.sub_type, s.sizes, s.user, s.version_list, s.game_version, s.lm_version])?;
         s.id = tx.last_insert_rowid();
+        if !s.classification.is_empty() {
+            // Keep the exact relative directory separate from the comma-separated
+            // category label. Never interpret it as a filesystem destination.
+            let label = s.classification.replace(',', "，");
+            tx.execute("UPDATE schematics SET classification=?1, schematic_tags=?2 WHERE id=?3",
+                params![s.classification, label, s.id])?;
+            let current: String = tx.query_row("SELECT COALESCE(classification, '') FROM user_data WHERE id=1", [], |row| row.get(0))?;
+            if !current.split(',').any(|category| category.trim() == label) {
+                let categories = if current.is_empty() { label } else { format!("{current},{label}") };
+                tx.execute("UPDATE user_data SET classification=?1 WHERE id=1", [categories])?;
+            }
+        }
         ensure!(
             tx.execute(
                 "UPDATE user_data SET schematics=schematics+1 WHERE id=1",
@@ -393,6 +425,25 @@ mod tests {
         }
     }
     #[test]
+    fn renamed_duplicates_are_exact_and_folder_tags_are_transactional() {
+        let root = tempfile::tempdir().unwrap();
+        let files = FileManager::for_test(root.path().to_owned());
+        let mut conn = database();
+        let mut original = fixture(2, 6);
+        let mut renamed = fixture(2, 6);
+        renamed.bytes = original.bytes.clone();
+        renamed.schematic.name = "renamed.litematic".into();
+        original.schematic.classification = "山谷/北,桥".into();
+        let id = persist_import(&mut conn, &files, original, None).unwrap();
+        let row = find_schematic(&conn, id).unwrap();
+        assert_eq!(row.classification, "山谷/北,桥");
+        assert_eq!(row.schematic_tags, "山谷/北，桥");
+        assert_eq!(duplicate_id(&conn, &files, &renamed).unwrap(), Some(id));
+        renamed.bytes[0] ^= 1;
+        assert_eq!(duplicate_id(&conn, &files, &renamed).unwrap(), None);
+        assert_eq!(user_count(&conn), 1);
+    }
+    #[test]
     fn every_export_format_imports_with_atomic_metadata_and_original_bytes() {
         let root = tempfile::tempdir().unwrap();
         let files = FileManager::for_test(root.path().to_owned());
@@ -408,6 +459,7 @@ mod tests {
             (4, 2),
             (5, -1),
             (6, -1),
+            (7, -1),
         ] {
             let prepared = fixture(format, subtype);
             let bytes = prepared.bytes.clone();
@@ -451,12 +503,12 @@ mod tests {
                     .iter()
                     .any(|b| b.block.id.name.as_ref() == "minecraft:stone")
             );
-            if matches!(format, 1..=3) {
+            if matches!(format, 1..=3 | 7) {
                 assert_eq!(version, Some(3578));
             }
         }
-        assert_eq!(count(&conn, "schematics"), 10);
-        assert_eq!(user_count(&conn), 10);
+        assert_eq!(count(&conn, "schematics"), 11);
+        assert_eq!(user_count(&conn), 11);
     }
     #[test]
     fn updated_import_retains_previous_file_tags_and_count_and_records_new_litematica_version() {

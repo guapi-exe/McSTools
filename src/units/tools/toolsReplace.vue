@@ -1,663 +1,210 @@
 <script setup lang="ts">
-import {defineProps, reactive, onMounted, watch, ref} from "vue";
-import type { RequirementStatistics, RequirementStatistic } from "../../modules/requirements.ts";
-import { jeBlocks, fetchJeBlocks, type SubData } from "../../modules/je_blocks.ts";
-import {invoke} from "@tauri-apps/api/core";
-import {getIconUrl, toast} from "../../modules/others.ts";
-import {BlockData, BlockDataNew} from "../../modules/replace_data.ts";
-import {schematic_id} from "../../modules/tools_data.ts";
-import { useI18n } from 'vue-i18n';
-const { t: $t } = useI18n();
-const active = ref('brief')
-const blockIdInput = ref('')
-const propertiesInput = ref('')
+import {computed, onMounted, ref, watch} from 'vue'
+import {useI18n} from 'vue-i18n'
+import {invoke} from '@tauri-apps/api/core'
+import {toast} from '../../modules/others'
+import {getIconUrl} from '../../modules/block_icons'
+import {materialName} from '../../modules/materials/block_names'
+import {jeBlocks, fetchJeBlocks} from '../../modules/je_blocks'
+import type {RequirementStatistics} from '../../modules/requirements'
+import type {BlockData} from '../../modules/replace_data'
+import {schematic_id} from '../../modules/tools_data'
+import {markLocalSchematicsDirty} from '../../modules/upload_schematic'
+import {userData} from '../../modules/user_data'
+import {nativeReplacementRules, replacementId, replacementProperties, type Replacement} from '../../modules/replacement_rules'
 
-const idRules = [
-  (v: string) => !!v.trim() || $t('toolsReplace.idRequired'),
-  (v: string) => /^[a-z0-9_]+:[a-z0-9_/]+$/i.test(v) || $t('toolsReplace.idFormat')
-]
-
-const propRules = [
-  (v: string) => {
-    if (!v) return true
-    return v.split('\n').every(line => {
-      const [key, value] = line.split('=')
-      return key?.trim() && value?.trim()
-    }) || $t('toolsReplace.propFormat')
+const props = defineProps<{data?: RequirementStatistics; blocks?: BlockData[]}>()
+const {t, locale} = useI18n()
+const mode = ref<0 | 1>(0)
+const lookup = (id: string) => materialName(id, locale.value)
+const format = (block: BlockData, sep = ', ') => Object.entries(block.properties).map(([k,v]) => `${k}=${v}`).join(sep)
+const nameOf = (block: BlockData) => `${lookup(block.id)} · ${block.id}${mode.value ? ' ' + format(block) : ''}`
+const scope = (rule: Replacement) => rule.global ? t('desktop.ruleScope') : t('desktop.ruleLimit', {n:rule.quantity})
+const sources = computed(() => mode.value ? props.blocks ?? [] : (props.data?.items ?? []).map(({id}) => ({id,properties:{}})))
+const targets = computed(() => {
+  const ids = new Set<string>()
+  for (const entry of jeBlocks.value ?? []) {
+    const raw = entry?.block_name || (entry?.block_id?.includes(':') ? entry.block_id : '')
+    const id = replacementId(raw)
+    if (id) ids.add(id)
   }
-]
-
-const parseProperties = (input: string): Record<string, string> => {
-  return input.split('\n').reduce((acc, line) => {
-    const [key, ...values] = line.split('=')
-    if (key && values.length > 0) {
-      acc[key.trim()] = values.join('=').trim()
-    }
-    return acc
-  }, {} as Record<string, string>)
+  return Array.from(ids, id => ({id, label: `${lookup(id)} · ${id}`}))
+})
+const source = ref<BlockData | null>(null)
+const target = ref<string | null>(null)
+const propertyText = ref('')
+const global = ref(true)
+const amount = ref(1)
+const rules = ref<Replacement[]>([])
+const error = ref('')
+const busy = ref(false)
+const confirm = ref(false)
+const targetId = computed(() => replacementId(target.value ?? ''))
+const targetProps = computed(() => mode.value ? replacementProperties(propertyText.value) : {})
+function resetDraft() {
+  source.value = null
+  target.value = null
+  propertyText.value = error.value = ''
+  amount.value = 1
 }
+watch(mode, resetDraft)
+watch(source, block => {
+  if (mode.value && block) {
+    target.value = block.id
+    propertyText.value = format(block,'\n')
+  }
+})
+watch(schematic_id, () => { resetDraft(); rules.value = []; confirm.value = false })
+onMounted(() => { void fetchJeBlocks().catch(() => { error.value = t('toolsReplace.loadBlockError') }) })
 
-const updateBlockData = debounce(() => {
-
+function add() {
+  const from = source.value
+  if (!from || !target.value) { error.value = t('toolsReplace.selectBlockAndTarget'); return }
+  if (!targetId.value) { error.value = t('toolsReplace.invalidIdFormat'); return }
+  const properties = targetProps.value
+  if (!properties) { error.value = t('toolsReplace.propFormat'); return }
+  if (!global.value && (!Number.isSafeInteger(amount.value) || amount.value <= 0)) {
+    error.value = t('desktop.ruleCount'); return
+  }
+  if (from.id === targetId.value && (!mode.value || (Object.keys(properties).length === Object.keys(from.properties).length
+    && Object.entries(properties).every(([key,value]) => from.properties[key] === value)))) {
+    error.value = t('desktop.ruleSame'); return
+  }
+  rules.value.push({mode:mode.value, source:from, target:{id:targetId.value, properties},
+    quantity:global.value ? 1 : amount.value, global:global.value})
+  resetDraft()
+}
+async function execute() {
+  const id = schematic_id.value
+  if (!id || busy.value || !rules.value.length) return
+  busy.value = true
   try {
-    if (!/^[a-z0-9_]+:[a-z0-9_/]+$/i.test(blockIdInput.value)) {
-  throw new Error($t('toolsReplace.invalidIdFormat'))
-    }
-    state.selectedReplacementDetails = {
-      id: blockIdInput.value,
-      properties: parseProperties(propertiesInput.value)
-    }
-  } catch (err) {
-    state.selectedReplacementDetails = null
-  }
-}, 300)
-
-function debounce(fn: Function, delay: number) {
-  let timeoutId: number
-  return (...args: any[]) => {
-    clearTimeout(timeoutId)
-    timeoutId = setTimeout(() => fn.apply(null, args), delay)
-  }
-}
-
-interface ReplacementRule {
-  replaceMode: number,
-  original: RequirementStatistic;
-  originalDetails: BlockData;
-  replacement: SubData;
-  replacementDetails: BlockData;
-  quantity: number;
-}
-const props = defineProps<{
-  data: RequirementStatistics | undefined;
-  blocks: BlockData[] | undefined;
-}>();
-
-const state = reactive({
-  selectedOriginal: null as RequirementStatistic | null,
-  selectedOriginalDetails: null as BlockData | null,
-  selectedReplacement: null as SubData | null,
-  selectedReplacementDetails: null as BlockData | null,
-  quantity: 1,
-  globalReplace: true,
-  replacementRules: [] as ReplacementRule[],
-  isLoading: false,
-  error: null as string | null,
-  showConfirmDialog: false
-});
-
-onMounted(async () => {
-  try {
-    jeBlocks.value = await fetchJeBlocks();
-  } catch (err) {
-  state.error = err instanceof Error ? err.message : $t('toolsReplace.loadBlockError');
-  }
-});
-
-const addReplacementRule = (mode: number) => {
-  if (state.quantity <= 0) {
-    state.error = $t('toolsReplace.quantityGreaterThanZero');
-    return;
-  }
-
-  if (mode === 0) {
-    if (!state.selectedOriginal || !state.selectedReplacement) {
-      state.error = $t('toolsReplace.selectBlockAndTarget');
-      return;
-    }
-  } else {
-    if (!state.selectedOriginalDetails || !state.selectedReplacementDetails) {
-      state.error = $t('toolsReplace.selectBlockAndTargetDetails');
-      return;
-    }
-  }
-
-  state.replacementRules.push({
-    replaceMode: mode,
-    original: state.selectedOriginal,
-    replacement: state.selectedReplacement,
-    quantity: state.quantity,
-    originalDetails: state.selectedOriginalDetails,
-    replacementDetails: state.selectedReplacementDetails
-  });
-  resetSelection();
-};
-const hasProperties = (block: BlockData): boolean => {
-  return Object.keys(block.properties).length > 0
-}
-
-// 精准模式：只检索方块ID
-const filterBlocksById = (_value: string, query: string, item?: any) => {
-  if (!query) return true
-  const search = query.toLowerCase()
-  const block = item?.raw as BlockData
-  if (!block) return false
-  return block.id.toLowerCase().includes(search)
-}
-
-// 简单模式：同时检索中文名和ID
-const filterBlocksByNameAndId = (_value: string, query: string, item?: any) => {
-  if (!query) return true
-  const search = query.toLowerCase()
-  const block = item?.raw
-  if (!block) return false
-  
-  const zhName = block.zh_cn || ''
-  if (zhName.includes(search)) return true
-  
-  const blockId = block.id || ''
-  if (blockId.toLowerCase().includes(search)) return true
-  
-  return false
-}
-
-const convertToNewBlockData = (oldData: any): BlockDataNew | null => {
-  if (!oldData) return null;
-
-  const idValue = typeof oldData.id === 'string' ?
-      { name: oldData.id } :
-      (oldData.id?.name ? oldData.id : null);
-
-  if (!idValue) {
-    console.error('Invalid block id format:', oldData.id);
-    return null;
-  }
-
-  return {
-    id: idValue,
-    properties: oldData.properties || {}
-  };
-};
-
-
-const executeReplacement = async () => {
-  try {
-    state.isLoading = true;
-    state.error = null;
-    let rules = state.replacementRules.map(r => ({
-      schematic_id: schematic_id.value,
-      mode: r.replaceMode,
-      original_id: r.original?.id,
-      replacement_id: typeof r.replacement === 'object'
-          ? `minecraft:${r.replacement?.block_name}`
-          : r.replacement,
-      original_details: convertToNewBlockData(r.originalDetails),
-      replacement_details: convertToNewBlockData(r.replacementDetails),
-      quantity: r.quantity,
-      global: state.globalReplace
-    }))
-
-    const result = await invoke<boolean>('schematic_replacement', {
-      rules: rules
-    });
-
-    if (result) {
-      state.replacementRules = [];
-      state.showConfirmDialog = false;
-    }
-    toast.success($t('toolsReplace.replaceSuccess'), {
-      timeout: 3000
-    });
-  } catch (err) {
-    state.error = err instanceof Error ? err.message : $t('toolsReplace.replaceFailed');
-    toast.error($t('toolsReplace.error', {error: String(err)}), {
-      timeout: 3000
-    });
-
+    const saved = await invoke<boolean>('schematic_replacement', {rules: nativeReplacementRules(id, rules.value)})
+    if (!saved) throw new Error(t('toolsReplace.replaceFailed'))
+    if (userData.value) userData.value.schematics = (userData.value.schematics ?? 0) + 1
+    markLocalSchematicsDirty()
+    if (schematic_id.value === id) { rules.value = []; error.value = '' }
+    toast.success(t('toolsReplace.replaceSuccess'))
+  } catch (e) {
+    if (schematic_id.value === id) error.value = t('toolsReplace.error', {error:String(e)})
   } finally {
-    state.isLoading = false;
+    busy.value = confirm.value = false
   }
-};
-const resetSelection = () => {
-  state.selectedOriginal = null;
-  state.selectedOriginalDetails = null;
-  state.selectedReplacement = null;
-  state.selectedOriginalDetails = null;
-  state.quantity = 1;
-  state.error = null;
-  blockIdInput.value = '';
-  propertiesInput.value = '';
-};
-const formatProperties = (props: Record<string, string>) => {
-  return Object.entries(props)
-      .map(([k, v]) => `${k}=${v}`)
-      .join(', ');
 }
-
-const removeRule = (index: number) => {
-  state.replacementRules.splice(index, 1);
-};
-watch(() => [state.globalReplace, state.selectedOriginal], ([global, selected]) => {
-  if (global && selected) {
-    state.quantity = (selected as RequirementStatistic).num
-  } else if (!global) {
-    state.quantity = 1
-  }
-}, { deep: true })
-
-watch(() => state.selectedOriginalDetails, (newVal) => {
-  if (newVal && active.value === "details") {
-    blockIdInput.value = newVal.id
-    propertiesInput.value = Object.entries(newVal.properties)
-      .map(([key, value]) => `${key}=${value}`)
-      .join('\n')
-    updateBlockData()
-  }
-}, { deep: true })
-
 </script>
 
 <template>
-
-  <v-row class="pa-4" no-gutters>
-    <v-col cols="4">
-      <v-tabs v-model="active" align-tabs="center" color="blue-lighten-1">
-  <v-tab value="brief">{{$t('toolsReplace.briefMode')}}</v-tab>
-  <v-tab value="details">{{$t('toolsReplace.detailsMode')}}</v-tab>
-      </v-tabs>
-      <v-window v-model="active">
-        <v-window-item value="brief">
-          <div class="d-flex align-center mb-4">
-            <v-icon icon="mdi-magnify" class="mr-2"/>
-            <v-combobox
-                v-model="state.selectedOriginal"
-                :label="$t('toolsReplace.searchBlock')"
-                :items="props.data?.items ?? []"
-                item-title="zh_cn"
-                item-value="id"
-                clearable
-                :loading="!props.data"
-                :custom-filter="filterBlocksByNameAndId"
-            >
-              <template v-slot:selection="{ item }">
-                <div class="d-flex align-center">
-                  <v-avatar size="32" rounded="0" class="mr-2">
-                    <img :src="getIconUrl(item.raw.id)" :alt="item.raw.id">
-                  </v-avatar>
-                  <div>
-                    <span class="text-body-2">{{ item.raw.zh_cn }}</span>
-                  </div>
-                </div>
-              </template>
-              <template v-slot:item="{ props: itemProps, item }">
-                <v-list-item v-bind="itemProps">
-                  <template v-slot:prepend>
-                    <v-avatar size="32" rounded="0" class="mr-2">
-                      <img
-                          :src="getIconUrl(item.raw.id)"
-                          :alt="item.raw.zh_cn"
-                      >
-                    </v-avatar>
-                  </template>
-                  <v-list-item-subtitle class="text-caption">
-                    {{$t('toolsReplace.id')}}: {{ item.raw.id }}
-                  </v-list-item-subtitle>
-                </v-list-item>
-              </template>
-            </v-combobox>
+  <section class="replace-layout ui-reading">
+    <div class="replace-controls">
+      <v-btn-toggle v-model="mode" mandatory density="compact" color="primary" variant="text">
+        <v-btn :value="0">{{ t('toolsReplace.briefMode') }}</v-btn>
+        <v-btn :value="1">{{ t('toolsReplace.detailsMode') }}</v-btn>
+      </v-btn-toggle>
+      <v-autocomplete v-model="source" :items="sources" :item-title="nameOf" :item-value="nameOf" return-object
+        :label="t('toolsReplace.searchBlock')" density="compact" variant="outlined" clearable hide-details>
+        <template #item="{props: row, item}">
+          <v-list-item v-bind="row" :title="lookup(item.raw.id)" :subtitle="[item.raw.id,format(item.raw)].filter(Boolean).join(' · ')">
+            <template #prepend><img class="rule-icon" :src="getIconUrl(item.raw.id)" alt="" /></template>
+          </v-list-item>
+        </template>
+      </v-autocomplete>
+      <v-combobox v-if="mode === 0" v-model="target" :items="targets" item-title="label" item-value="id" :return-object="false"
+        :label="t('toolsReplace.replaceTo')" :loading="!jeBlocks" density="compact" variant="outlined" clearable hide-details>
+        <template #item="{props: row, item}">
+          <v-list-item v-bind="row" :title="lookup(item.raw.id)" :subtitle="item.raw.id">
+            <template #prepend><img class="rule-icon" :src="getIconUrl(item.raw.id)" alt="" /></template>
+          </v-list-item>
+        </template>
+      </v-combobox>
+      <template v-else>
+        <v-text-field v-model="target" :label="t('toolsReplace.blockIdLabel')" variant="outlined" density="compact" hide-details/>
+        <v-textarea v-model="propertyText" rows="3" :label="t('toolsReplace.blockPropsLabel')" :placeholder="t('toolsReplace.blockPropsPlaceholder')"
+          variant="outlined" density="compact" hide-details :error="!targetProps"/>
+      </template>
+      <div class="scope-row">
+        <v-switch v-model="global" color="primary" :label="t('toolsReplace.globalReplace')" hide-details density="compact" inset />
+        <v-text-field v-if="!global" v-model.number="amount" :label="t('toolsReplace.replaceQuantity')" variant="outlined" density="compact"
+          type="number" min="1" step="1" hide-details/>
+      </div>
+      <v-alert v-if="error" type="error" variant="tonal" density="compact" closable @click:close="error = ''">{{ error }}</v-alert>
+      <v-btn variant="tonal" color="primary" prepend-icon="mdi-plus" :disabled="busy || rules.length >= 4096" @click="add">{{ t('toolsReplace.addToList') }}</v-btn>
+    </div>
+    <div class="rule-panel">
+      <div class="rule-heading">
+        <h2>{{ t('desktop.ruleList') }} · {{ rules.length }}</h2>
+        <v-btn color="primary" variant="flat" prepend-icon="mdi-swap-horizontal" :disabled="!rules.length || busy" @click="confirm = true">
+          {{ t('toolsReplace.executeReplace') }}
+        </v-btn>
+      </div>
+      <div v-if="!rules.length" class="empty-rules"><v-icon icon="mdi-swap-horizontal" size="40"/>{{ t('toolsReplace.noRules') }}</div>
+      <div v-else class="rule-list">
+        <div v-for="(rule,index) in rules" :key="index" class="rule-line">
+          <span class="rule-index">{{ index + 1 }}</span>
+          <template v-for="(block,side) in [rule.source, rule.target]" :key="side">
+            <v-icon v-if="side" icon="mdi-arrow-right" color="primary" size="small"/>
+            <div class="rule-block" :title="block.id">
+              <img class="rule-icon" :src="getIconUrl(block.id)" alt="" loading="lazy" decoding="async"/>
+              <div>
+                <strong>{{ lookup(block.id) }}</strong>
+                <div class="rule-state">{{ rule.mode ? format(block) || block.id : block.id }}</div>
+              </div>
+            </div>
+          </template>
+          <div class="rule-scope">
+            {{ scope(rule) }}
+            <div class="rule-state">{{ t(rule.mode ? 'toolsReplace.detailsMode' : 'toolsReplace.briefMode') }}</div>
           </div>
-          <div class="d-flex align-center">
-            <v-icon icon="mdi-arrow-right" class="mx-2"/>
-            <v-combobox
-                v-model="state.selectedReplacement"
-                :label="$t('toolsReplace.replaceTo')"
-                :items="jeBlocks || []"
-                item-title="zh_cn"
-                item-value="block_name"
-                :loading="!jeBlocks"
-                clearable
-            >
-              <template v-slot:selection="{ item }">
-                <div class="d-flex align-center">
-                  <v-avatar size="32" rounded="0" class="mr-2">
-                    <img :src="getIconUrl(`minecraft:${item.raw.block_name}`)" :alt="item.raw.zh_cn">
-                  </v-avatar>
-                  <div>
-                    <span class="text-body-2">{{ item.raw.zh_cn }}</span>
-                  </div>
-                </div>
-              </template>
-              <template v-slot:item="{ props: itemProps, item }">
-                <template v-if="typeof item.raw === 'object'">
-                  <v-list-item v-bind="itemProps">
-                    <template v-slot:prepend>
-                      <v-avatar size="32" rounded="0" class="mr-2">
-                        <img
-                            :src="getIconUrl(`minecraft:${item.raw.block_name}`)"
-                            :alt="item.raw.zh_cn"
-                        >
-                      </v-avatar>
-                    </template>
-                    <v-list-item-subtitle class="text-caption">
-                      {{$t('toolsReplace.id')}}: minecraft:{{ item.raw.block_name }}
-                    </v-list-item-subtitle>
-                  </v-list-item>
-                </template>
-                <template v-else>
-                  <v-list-item v-bind="itemProps" :title="item.raw">
-                    <template v-slot:prepend>
-                      <v-avatar size="32" rounded="0" class="mr-2">
-                        <img
-                            :src="getIconUrl(item.raw)"
-                            :alt="item.raw"
-                            onerror="this.style.display='none'"
-                        >
-                      </v-avatar>
-                    </template>
-                    <v-list-item-subtitle class="text-caption">
-                      {{$t('toolsReplace.customId')}}: {{ item.raw }}
-                    </v-list-item-subtitle>
-                  </v-list-item>
-                </template>
-              </template>
-            </v-combobox>
-          </div>
-          <v-text-field
-              v-model.number="state.quantity"
-              :label="$t('toolsReplace.replaceQuantity')"
-              type="number"
-              min="1"
-              class="mt-4"
-              :disabled="state.globalReplace && !!state.selectedOriginal"
-          :hint="state.globalReplace
-        ? (state.selectedOriginal
-          ? $t('toolsReplace.globalReplaceLocked', {block: state.selectedOriginal.zh_cn, num: state.selectedOriginal.num})
-          : $t('toolsReplace.selectBlockFirst'))
-        : ''"
-              persistent-hint
-          />
-          <v-checkbox
-              v-model="state.globalReplace"
-              :label="$t('toolsReplace.globalReplace')"
-              density="compact"
-              :disabled="true"
-          />
-          <v-btn
-              block
-              prepend-icon="mdi-playlist-plus"
-              class="mb-2"
-              color="secondary"
-              @click="addReplacementRule(0)"
-          >
-            {{$t('toolsReplace.addToList')}}
-          </v-btn>
-          <v-btn
-              color="green"
-              block
-              prepend-icon="mdi-swap-horizontal"
-              :disabled="state.replacementRules.length === 0"
-              @click="state.showConfirmDialog = true"
-          >
-            {{$t('toolsReplace.executeReplace')}}
-          </v-btn>
-        </v-window-item>
-        <v-window-item value="details">
-          <div class="d-flex align-center mb-4">
-            <v-icon icon="mdi-magnify" class="mr-2"/>
-            <v-combobox
-                v-model="state.selectedOriginalDetails"
-                :label="$t('toolsReplace.searchBlockWithProps')"
-                :items="props.blocks ?? []"
-                item-title="id"
-                clearable
-                :loading="!props.data"
-                :custom-filter="filterBlocksById"
-                :auto-filter-first="false"
-            >
-              <template v-slot:selection="{ item }">
-                <div class="d-flex align-center">
-                  <v-avatar size="32" rounded="0" class="mr-2">
-                    <img :src="getIconUrl(item.raw.id)" :alt="item.raw.id">
-                  </v-avatar>
-                  <div>
-                    <span class="text-body-2">{{ item.raw.id }}</span>
-
-                  </div>
-                </div>
-              </template>
-
-              <template v-slot:item="{ props: itemProps, item }">
-                <v-list-item v-bind="itemProps" :title="undefined">
-                  <template v-slot:prepend>
-                    <v-avatar size="32" rounded="0" class="mr-2">
-                      <img :src="getIconUrl(item.raw.id)" :alt="item.raw.id">
-                    </v-avatar>
-                  </template>
-                  <v-list-item-title class="d-flex align-center">
-                    <span class="text-body-2">{{ item.raw.id }}</span>
-                    <v-chip
-                        v-if="hasProperties(item.raw)"
-                        size="small"
-                        class="ml-2"
-                        color="green"
-                    >
-                      {{ Object.keys(item.raw.properties).length }} 属性
-                    </v-chip>
-                  </v-list-item-title>
-                  <v-list-item-subtitle v-if="hasProperties(item.raw)" class="text-caption">
-                    {{ Object.entries(item.raw.properties).map(([k,v]) => `${k}=${v}`).join(', ') }}
-                  </v-list-item-subtitle>
-                </v-list-item>
-              </template>
-            </v-combobox>
-          </div>
-          <div class="d-flex align-center">
-            <v-icon icon="mdi-arrow-right" class="mx-2"/>
-            <v-row no-gutters>
-              <v-col cols="12">
-                <v-text-field
-                    v-model="blockIdInput"
-                    :label="$t('toolsReplace.blockIdLabel')"
-                    :placeholder="$t('toolsReplace.blockIdPlaceholder')"
-                    :rules="idRules"
-                    @update:model-value="updateBlockData"
-                />
-              </v-col>
-              <v-col cols="12">
-                <v-textarea
-                    v-model="propertiesInput"
-                    :label="$t('toolsReplace.blockPropsLabel')"
-                    :placeholder="$t('toolsReplace.blockPropsPlaceholder')"
-                    rows="3"
-                    :rules="propRules"
-                    @update:model-value="updateBlockData"
-                >
-                  <template #append>
-                    <v-tooltip :text="$t('toolsReplace.blockPropsTooltip')">
-                      <template v-slot:activator="{ props }">
-                        <v-icon v-bind="props" icon="mdi-information" size="small"/>
-                      </template>
-                    </v-tooltip>
-                  </template>
-                </v-textarea>
-              </v-col>
-              <v-col cols="12">
-                <div v-if="state.selectedReplacementDetails" class="preview-box">
-                  <div class="text-caption text-grey">{{$t('toolsReplace.preview')}}：</div>
-                  <pre>{{ JSON.stringify(state.selectedReplacementDetails, null, 2) }}</pre>
-                </div>
-              </v-col>
-            </v-row>
-          </div>
-          <v-checkbox
-              v-model="state.globalReplace"
-              label="全局替换"
-              density="compact"
-              :disabled="true"
-          />
-          <v-btn
-              block
-              prepend-icon="mdi-playlist-plus"
-              class="mb-2"
-              color="secondary"
-              @click="addReplacementRule(1)"
-          >
-            添加列表
-          </v-btn>
-          <v-btn
-              color="green"
-              block
-              prepend-icon="mdi-swap-horizontal"
-              :disabled="state.replacementRules.length === 0"
-              @click="state.showConfirmDialog = true"
-          >
-            执行替换
-          </v-btn>
-        </v-window-item>
-      </v-window>
-
-      <v-alert
-          v-if="state.error"
-          type="error"
-          density="compact"
-          class="mt-4"
-      >
-        {{ state.error }}
-      </v-alert>
-    </v-col>
-
-    <v-col cols="8">
-      <v-table density="compact" class="elevation-1">
-        <thead>
-        <tr>
-          <th>{{$t('toolsReplace.mode')}}</th>
-          <th>{{$t('toolsReplace.originalBlock')}}</th>
-          <th>{{$t('toolsReplace.newBlock')}}</th>
-          <th>{{$t('toolsReplace.quantity')}}</th>
-          <th>{{$t('toolsReplace.action')}}</th>
-        </tr>
-        </thead>
-        <tbody>
-        <tr v-for="(rule, index) in state.replacementRules" :key="index">
-          <td>
-            <v-chip :color="rule.replaceMode === 0 ? 'blue' : 'teal'" variant="tonal" size="small">
-              {{ rule.replaceMode === 0 ? $t('toolsReplace.briefMode') : $t('toolsReplace.detailsMode') }}
-            </v-chip>
-          </td>
-
-          <td>
-            <template v-if="rule.replaceMode === 0">
-              <div class="d-flex align-center">
-                <v-avatar size="32" rounded="0" class="mr-2">
-                  <img :src="getIconUrl(rule.original.id)" :alt="rule.original.zh_cn">
-                </v-avatar>
-                {{ rule.original.zh_cn }}
-              </div>
-            </template>
-            <template v-else>
-              <div class="d-flex align-center">
-                <v-avatar size="32" rounded="0" class="mr-2">
-                  <img :src="getIconUrl(rule.originalDetails.id)" :alt="rule.originalDetails.id">
-                </v-avatar>
-                <div>
-                  <div>{{ rule.originalDetails.id }}</div>
-                  <div v-if="Object.keys(rule.originalDetails.properties).length" class="text-caption text-grey">
-                    {{ formatProperties(rule.originalDetails.properties) }}
-                  </div>
-                </div>
-              </div>
-            </template>
-          </td>
-
-          <td>
-            <template v-if="rule.replaceMode === 0">
-              <div v-if="typeof rule.replacement === 'object'" class="d-flex align-center">
-                <v-avatar size="32" rounded="0" class="mr-2">
-                  <img :src="getIconUrl(`minecraft:${rule.replacement.block_name}`)" :alt="rule.replacement.zh_cn">
-                </v-avatar>
-                {{ rule.replacement.zh_cn }}
-              </div>
-              <div v-else class="d-flex align-center">
-                <v-avatar size="32" rounded="0" class="mr-2">
-                  <img :src="getIconUrl(rule.replacement)" :alt="rule.replacement">
-                </v-avatar>
-                {{ rule.replacement }}
-              </div>
-            </template>
-            <template v-else>
-              <div class="d-flex align-center">
-                <v-avatar size="32" rounded="0" class="mr-2">
-                  <img :src="getIconUrl(rule.replacementDetails.id)" :alt="rule.replacementDetails.id">
-                </v-avatar>
-                <div>
-                  <div>{{ rule.replacementDetails.id }}</div>
-                  <div v-if="Object.keys(rule.replacementDetails.properties).length" class="text-caption text-grey">
-                    {{ formatProperties(rule.replacementDetails.properties) }}
-                  </div>
-                </div>
-              </div>
-            </template>
-          </td>
-
-          <td>
-            <template v-if="rule.replaceMode === 0">
-              {{ rule.quantity }}
-            </template>
-            <template v-else>
-              {{$t('toolsReplace.defaultGlobal')}}
-            </template>
-
-          </td>
-          <td>
-      <v-btn
-        variant="text"
-        color="error"
-        icon="mdi-delete"
-        @click="removeRule(index)"
-      >{{$t('toolsReplace.delete')}}</v-btn>
-          </td>
-        </tr>
-
-        <tr v-if="state.replacementRules.length === 0">
-          <td colspan="5" class="text-center text-grey">
-            {{$t('toolsReplace.noRules')}}
-          </td>
-        </tr>
-        </tbody>
-      </v-table>
-    </v-col>
-
-    <v-dialog
-        v-model="state.showConfirmDialog"
-        max-width="500"
-        persistent
-    >
-      <v-card>
-        <v-card-title class="text-h6">
-          <v-icon icon="mdi-alert" color="warning" class="mr-2"/>
-          {{$t('toolsReplace.confirmReplace')}}
-        </v-card-title>
-        <v-card-subtitle>
-          {{$t('toolsReplace.replaceExportHint')}}
-        </v-card-subtitle>
+          <v-btn icon="mdi-trash-can-outline" variant="text" size="small" :aria-label="t('toolsReplace.delete')"
+            :disabled="busy" @click="rules.splice(index,1)"/>
+        </div>
+      </div>
+    </div>
+    <v-dialog v-model="confirm" max-width="540" :persistent="busy">
+      <v-card :title="t('toolsReplace.confirmReplace')">
         <v-card-text>
-          {{$t('toolsReplace.replacePreview', {count: state.replacementRules.length})}}
-          <ul class="mt-2">
-            <li v-for="(rule, index) in state.replacementRules" :key="index">
-              {{ rule.replaceMode == 0 ? rule.original.zh_cn :  rule.originalDetails.id}} → {{ rule.replaceMode == 0 ? rule.replacement.zh_cn : rule.replacementDetails.id }} ×{{ rule.replaceMode == 0 ? rule.quantity : $t('toolsReplace.defaultGlobal') }}
+          {{ t('toolsReplace.replaceExportHint') }}
+          <p v-if="rules.length > 1" class="text-medium-emphasis">{{ t('desktop.rulesOrder') }}</p>
+          <ol class="confirm-rules">
+            <li v-for="(rule,index) in rules" :key="index">
+              {{ lookup(rule.source.id) }} → {{ lookup(rule.target.id) }} · {{ scope(rule) }}
+              <div v-if="rule.mode" class="rule-state">{{ format(rule.source) || '—' }} → {{ format(rule.target) || '—' }}</div>
             </li>
-          </ul>
+          </ol>
         </v-card-text>
         <v-card-actions>
-          <v-spacer/>
-          <v-btn @click="state.showConfirmDialog = false">{{$t('toolsReplace.cancel')}}</v-btn>
-          <v-btn
-              color="info"
-              :loading="state.isLoading"
-              @click="executeReplacement"
-          >
-            {{$t('toolsReplace.confirmExecute')}}
-          </v-btn>
+          <v-btn :disabled="busy" @click="confirm = false">{{ t('toolsReplace.cancel') }}</v-btn>
+          <v-btn color="primary" variant="flat" :loading="busy" @click="execute">{{ t('toolsReplace.confirmExecute') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
-  </v-row>
+  </section>
 </template>
 
 <style scoped>
-ul {
-  padding-left: 24px;
-  list-style-type: circle;
+.replace-layout { max-width: 1320px; display: grid; grid-template-columns: clamp(290px, 27vw, 360px) minmax(0,1fr); gap: var(--ui-inset); }
+.replace-controls { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.replace-controls > * { flex: none; }
+.replace-controls .v-btn-toggle { border-radius: 8px; background: var(--ui-soft); }
+.replace-controls .v-btn-toggle .v-btn { flex: 1; }
+.scope-row, .rule-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.scope-row .v-switch { flex: 0 0 auto; }
+.rule-panel { border: 1px solid var(--ui-line); border-radius: 10px; min-width: 0; }
+.rule-heading { border-bottom: 1px solid var(--ui-line); padding: 12px 16px; }
+.rule-heading h2 { font-size: 1rem; font-weight: 600; }
+.rule-list { overflow-y: auto; min-height: 0; }
+.rule-line { display: grid; align-items: center; gap: 8px; grid-template-columns: auto 1fr auto 1fr auto auto; padding: 12px 10px; font-size: .925rem; }
+.rule-line + .rule-line { border-top: 1px solid var(--ui-line); }
+.rule-line:hover { background: var(--ui-tint); }
+.rule-block { display: flex; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+.rule-icon { width: 28px; height: 28px; margin-right: 8px; image-rendering: pixelated; }
+.rule-state, .rule-index { color: var(--ui-muted); font-size: .825rem; }
+.empty-rules { display: grid; justify-items:center; gap: 10px; align-content: center; min-height: 210px; color: var(--ui-muted); }
+.confirm-rules { padding: 12px 0 0 20px; max-height: 40vh; overflow: auto; overflow-wrap: anywhere; }
+@media (min-width: 901px) {
+  .replace-layout { height: 100%; grid-template-rows: minmax(0, 1fr); }
+  .replace-controls { overflow: auto; padding: 2px 4px 12px; }
+  .rule-panel { display: flex; flex-direction: column; }
+  .empty-rules { flex: 1; min-height: 0; background-color: var(--ui-canvas); border-radius: 0 0 9px 9px; }
 }
-
+@media(max-width: 900px) { .replace-layout { grid-template-columns: minmax(0, 1fr); } }
 </style>

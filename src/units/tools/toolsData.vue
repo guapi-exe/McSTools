@@ -21,6 +21,8 @@ const keyOf = (path: SourcePath) => JSON.stringify(path)
 const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause)
 const readonly = computed(() => schematicData.value?.schematic_type === 4)
 type Row = {key: string; node: SourceNode; depth: number; more?: number}
+const nodeLabel = (node: SourceNode) => node.path.length ? node.name : t('desktop.fieldRoot')
+const nodeValue = (node: SourceNode) => node.size ? t('desktop.fieldCount', {n: node.size.toLocaleString()}) : node.preview
 const rows = computed(() => {
   const result: Row[] = []
   const visit = (node: SourceNode, depth: number) => {
@@ -33,7 +35,7 @@ const rows = computed(() => {
   }
   if (root.value) visit(root.value, 0)
   const query = filter.value?.trim().toLowerCase()
-  return query ? result.filter(row => row.more == null && `${row.node.name} ${row.node.preview}`.toLowerCase().includes(query)) : result
+  return query ? result.filter(row => row.more == null && `${nodeLabel(row.node)} ${row.node.type} ${nodeValue(row.node)}`.toLowerCase().includes(query)) : result
 })
 
 async function load() {
@@ -122,45 +124,54 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="data-container" aria-label="蓝图源数据">
+  <section class="data-container" :aria-label="t('tools.tabs.data')">
     <div class="source-toolbar">
-      <v-icon icon="mdi-file-tree-outline" color="info" />
-      <span class="text-body-2">源数据 · 按需展开</span>
+      <v-text-field v-model="filter" :label="t('desktop.fieldFilter')" prepend-inner-icon="mdi-magnify" density="compact" variant="outlined" hide-details clearable class="source-filter" />
       <v-spacer />
-      <v-text-field v-model="filter" label="筛选已展开的字段" prepend-inner-icon="mdi-magnify" density="compact" variant="outlined" hide-details clearable class="source-filter" />
-      <v-btn size="small" variant="text" :disabled="!root" @click="expanded = new Set(['[]'])">折叠子节点</v-btn>
-      <v-btn v-if="change_data" size="small" color="info" @click="showSaveDialog = true">保存修改</v-btn>
+      <v-btn prepend-icon="mdi-collapse-all-outline" variant="outlined" :disabled="!root" @click="expanded = new Set(['[]']); filter = ''">{{ t('desktop.fieldCollapse') }}</v-btn>
+      <v-btn v-if="change_data" prepend-icon="mdi-content-save-outline" variant="flat" color="primary" @click="showSaveDialog = true">{{ t('desktop.fieldSave') }}</v-btn>
     </div>
     <v-alert v-if="error" type="warning" variant="tonal" density="compact" class="source-error ma-3" closable @click:close="error = ''">
-      {{ error }} <v-btn v-if="!root" variant="text" size="small" @click="load">重试</v-btn>
+      {{ error }} <v-btn v-if="!root" variant="text" size="small" @click="load">{{ t('desktop.retry') }}</v-btn>
     </v-alert>
     <div v-if="loading" class="source-placeholder" role="status"><v-progress-circular indeterminate color="info" /><span>{{ t('toolsData.loading') }}</span></div>
     <div v-else-if="sureLoading" class="source-placeholder">
       <v-alert variant="tonal" color="warning">{{ t('toolsData.tooLarge', {size: schematicData?.sizes ?? ''}) }}</v-alert>
       <v-btn color="info" @click="load">{{ t('toolsData.confirmLoad') }}</v-btn>
     </div>
-    <v-virtual-scroll v-else-if="root" :items="rows" :item-height="36" class="source-tree" role="tree" aria-label="NBT 字段" :aria-busy="pending.size > 0">
-      <template #default="{item}">
-        <div v-if="item.more != null" class="source-row" :style="{paddingLeft: `${12 + item.depth * 20}px`}">
-          <v-btn variant="text" color="info" size="small" :loading="pending.has(keyOf(item.node.path))" @click="loadPage(item.node, item.more)">加载后续项（{{ item.more }} / {{ item.node.size }}）</v-btn>
-        </div>
-        <div v-else class="source-row" role="treeitem" :aria-level="item.depth + 1" :aria-expanded="item.node.size ? expanded.has(item.key) : undefined" tabindex="0" :style="{paddingLeft: `${12 + item.depth * 20}px`}" @dblclick="openEditor(item.node)" @keydown.enter.prevent="item.node.size ? toggle(item.node) : openEditor(item.node)" @keydown.space.prevent="toggle(item.node)">
-          <button class="source-expand" :disabled="!item.node.size" :aria-label="`${expanded.has(item.key) ? '折叠' : '展开'} ${item.node.name}`" @click="toggle(item.node)"><v-icon size="18" :icon="item.node.size ? (expanded.has(item.key) ? 'mdi-chevron-down' : 'mdi-chevron-right') : 'mdi-circle-small'" /></button>
-          <span class="source-name" :title="item.node.name">{{ item.node.name }}</span>
-          <span class="source-type">{{ item.node.type }}</span>
-          <span class="source-value" :title="item.node.preview">{{ item.node.preview }}</span>
-          <v-btn v-if="!readonly" icon="mdi-pencil-outline" variant="text" size="x-small" :aria-label="`编辑 ${item.node.name}`" :disabled="editing" @click.stop="openEditor(item.node)" />
-        </div>
-      </template>
-    </v-virtual-scroll>
+    <template v-else-if="root">
+      <div class="source-row source-head">
+        <span>{{ t('desktop.fieldName') }}</span><span>{{ t('desktop.fieldType') }}</span><span>{{ t('desktop.fieldValue') }}</span>
+      </div>
+      <div v-if="!rows.length" class="ui-empty">{{ t('desktop.fieldEmpty') }}</div>
+      <v-virtual-scroll v-else :items="rows" :item-height="42" class="source-tree" role="tree" :aria-label="t('tools.tabs.data')" :aria-busy="pending.size > 0">
+        <template #default="{item}">
+          <div v-if="item.more != null" class="source-more">
+            <v-btn variant="text" color="primary" size="small" :loading="pending.has(keyOf(item.node.path))" @click="loadPage(item.node, item.more)">{{ t('desktop.fieldMore') }} ({{ item.more }} / {{ item.node.size }})</v-btn>
+          </div>
+          <div v-else class="source-row" role="treeitem" :aria-level="item.depth + 1" :aria-expanded="item.node.size ? expanded.has(item.key) : undefined" tabindex="0"
+               @dblclick="openEditor(item.node)" @keydown.enter.self.prevent="item.node.size ? toggle(item.node) : openEditor(item.node)" @keydown.space.self.prevent="toggle(item.node)">
+            <div class="source-key" :style="{paddingLeft: `min(${item.depth * 18}px, 60%)`}">
+              <button type="button" class="source-expand" tabindex="-1" :disabled="!item.node.size" :aria-label="nodeLabel(item.node)" @dblclick.stop @click="toggle(item.node)">
+                <v-icon size="18" :icon="item.node.size ? (expanded.has(item.key) ? 'mdi-chevron-down' : 'mdi-chevron-right') : 'mdi-circle-small'" />
+              </button>
+              <span class="source-name ui-truncate" :title="nodeLabel(item.node)">{{ nodeLabel(item.node) }}</span>
+            </div>
+            <span class="source-type ui-truncate">{{ item.node.type }}</span>
+            <span class="source-value ui-truncate" :class="{'ui-muted': item.node.size}" :title="nodeValue(item.node)">{{ nodeValue(item.node) }}</span>
+            <v-btn v-if="!readonly" icon="mdi-pencil-outline" variant="text" size="small" :aria-label="`${t('desktop.edit')} ${nodeLabel(item.node)}`" :disabled="editing" @click.stop="openEditor(item.node)" />
+          </div>
+        </template>
+      </v-virtual-scroll>
+    </template>
     <v-dialog :model-value="!!editor" max-width="800" :persistent="editing" @update:model-value="value => { if (!value) editor = undefined }">
-      <v-card :title="`编辑 ${editor?.name ?? ''}`">
+      <v-card :title="`${t('desktop.edit')} · ${editor ? nodeLabel(editor) : ''}`">
         <v-card-text>
-          <p class="text-caption mb-3">SNBT 格式：字符串需加引号；Byte / Short / Long / Float 分别使用 b / s / l / f 后缀。应用后仍需保存到蓝图。</p>
-          <v-textarea v-model="editText" label="节点 SNBT" variant="outlined" rows="14" spellcheck="false" class="source-code" :disabled="editing" />
+          <v-textarea v-model="editText" :label="`SNBT · ${editor?.type ?? ''}`" variant="outlined" rows="12" spellcheck="false" class="source-code" hide-details :disabled="editing" />
+          <p class="ui-muted mt-3">{{ t('desktop.fieldSyntax') }}</p>
           <v-alert v-if="editError" type="error" variant="tonal">{{ editError }}</v-alert>
         </v-card-text>
-        <v-card-actions><v-spacer /><v-btn :disabled="editing" @click="editor = undefined">取消</v-btn><v-btn color="info" :loading="editing" @click="applyEdit">应用修改</v-btn></v-card-actions>
+        <v-card-actions><v-spacer /><v-btn :disabled="editing" @click="editor = undefined">{{ t('toolsData.cancel') }}</v-btn><v-btn variant="flat" color="primary" :loading="editing" @click="applyEdit">{{ t('desktop.fieldEdit') }}</v-btn></v-card-actions>
       </v-card>
     </v-dialog>
     <v-dialog v-model="showSaveDialog" max-width="600" :persistent="saving">
@@ -173,17 +184,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.data-container { height: calc(100vh - 160px); min-height: 360px; display: flex; flex-direction: column; overflow: hidden; color: rgb(var(--v-theme-on-surface)); }
-.source-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px 16px; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .1); }
-.source-filter { max-width: 280px; min-width: 180px; }
+.data-container { height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.source-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 16px var(--ui-gap); }
+.source-filter { max-width: 360px; min-width: 180px; }
 .source-error { flex: 0 0 auto; }
 .source-placeholder { flex: 1; display: flex; align-items: center; justify-content: center; gap: 16px; padding: 24px; }
-.source-tree { flex: 1; min-height: 240px; font-family: Consolas, monospace; }
-.source-row { height: 36px; display: flex; align-items: center; gap: 10px; padding-right: 12px; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .035); }
-.source-row:hover, .source-row:focus-visible { background: rgba(var(--v-theme-info), .08); }
-.source-expand { flex: 0 0 24px; height: 28px; }
-.source-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; }
-.source-type { opacity: .7; font-size: 11px; flex-shrink: 0; }
-.source-value { color: rgb(var(--v-theme-info)); flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
-.source-code { font-family: Consolas, monospace; }
+.source-tree { flex: 1; min-height: 0; }
+.source-tree, .source-head { overflow-y: auto; scrollbar-gutter: stable; }
+.source-row, .source-more { height: 42px; flex-shrink: 0; padding: 0 var(--ui-gap); border-bottom: 1px solid var(--ui-rule); }
+.source-row { display: grid; align-items: center; gap: 16px; grid-template-columns: minmax(0, 1.16fr) clamp(110px, 14vw, 210px) minmax(0, 1fr) 36px; font-size: .9rem; }
+.source-head { background: var(--ui-soft); border-top: 1px solid var(--ui-line); font-size: .84rem; color: var(--ui-muted); font-weight: 600; }
+.source-tree .source-row:is(:hover,:focus-within) { background: var(--ui-tint); }
+.source-row .v-btn { color: var(--ui-muted); }
+.source-row .v-btn:hover, .source-expand:hover { color: var(--ui-accent); }
+.source-key { min-width: 0; display: flex; gap: 6px; align-items: center; }
+.source-expand { flex: 0 0 26px; height: 34px; }
+.source-more { display: flex; align-items: center; }
+.source-type { color: var(--ui-muted); font-size: .85rem; }
+.source-value:not(.ui-muted) { color: var(--ui-accent); }
+.source-name, .source-value, .source-code :deep(textarea) { font-family: Consolas, 'SFMono-Regular', monospace !important; user-select: text; }
 </style>

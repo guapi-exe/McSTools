@@ -14,7 +14,7 @@ export function batchViewport(count:number,scrollTop:number){
   const first=Math.max(0,Math.floor(offset/rowHeight)-2),last=Math.min(count,first+Math.ceil(height/rowHeight)+4)
   return {height,first,last,paddingTop:first*rowHeight,paddingBottom:(count-last)*rowHeight}
 }
-export function batchFileAllowed(name:string){return /\.(?:litematic|schem|schematic|nbt|mcstructure|json|zip)$/i.test(name)}
+export function batchFileAllowed(name:string){return /\.(?:litematic|schem|schematic|nbt|mcstructure|json|bp|zip)$/i.test(name)}
 export function validateBatchFile(file:{name:string;size:number},remainingBytes=BATCH_INPUT_LIMIT){
   if(!batchFileAllowed(file.name))throw new Error('不支持的文件类型：'+file.name)
   const limit=/\.zip$/i.test(file.name)?BATCH_ARCHIVE_LIMIT:Math.min(remainingBytes,BATCH_INPUT_LIMIT)

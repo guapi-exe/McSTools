@@ -1,0 +1,8 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/prepare-linux-appimage.mjs"
+  },
+  "bundle": {
+    "useLocalToolsDir": true
+  }
+}

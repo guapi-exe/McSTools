@@ -71,6 +71,7 @@ const getMimeType = (path: string): string => {
         case 'jpg':
         case 'jpeg': return 'image/jpeg';
         case 'webp': return 'image/webp';
+        case 'bmp': return 'image/bmp';
         default: return 'application/octet-stream';
     }
 }

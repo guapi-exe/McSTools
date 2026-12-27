@@ -13,6 +13,7 @@ function moduleUrl(name) {
   urls.set(name, url); return url;
 }
 const {generateMapArt, fitAspect} = await import(moduleUrl('map-art'));
+const {guideArea, guideCell, areaMaterials} = await import(moduleUrl('map-guide'));
 const {generatedPayload} = await import(moduleUrl('generated-payload'));
 const {voxelizeModel} = await import(moduleUrl('voxelize'));
 const {buildVoxelSurface} = await import(moduleUrl('voxel-surface'));
@@ -20,6 +21,23 @@ const {validateModelFiles, checkMeshText, checkStl, checkGltf, modelPath, aborta
 const settings = {match:'oklab',brightness:1,contrast:1,saturation:1,gamma:1,dither:'none',adaptive:0,relief:false,maxHeight:2,axis:'y',alphaThreshold:127,backing:false,support:false,supportBlock:'minecraft:scaffolding'};
 const block = (id, color=100) => ({id:'minecraft:'+id,label:id,group:'test',color:[color,color,color],normal:[100,100,100],low:[20,20,20],high:[200,200,200]});
 const input = (values, extra={}) => ({width:2,height:values.length/2,rgba:Uint8ClampedArray.from(values.flatMap(v=>[v,v,v,255])),palette:[block('stone')],settings:{...settings,...extra}});
+test('guide coordinates equal actual surface blocks on each axis including relief, support, transparency and partial tiles',()=>{
+  for (const axis of ['x','y','z']) {
+    const source=input(Array.from({length:129*2},(_,i)=>[20,200,100][i%3]),{axis,relief:true,backing:true,support:true,maxHeight:6});
+    source.rgba[3]=0;
+    const out=generateMapArt(source);
+    assert.deepEqual(guideArea(out,0,1),{left:0,top:128,width:2,height:1});
+    assert.deepEqual(areaMaterials(out,guideArea(out,0,0)),[[1,255]]);
+    assert.throws(()=>guideArea(out,1,0));
+    assert.equal(guideCell(out,0,0),null);
+    assert.equal(guideCell(out,2,0),null);
+    for(let i=1;i<258;i++){
+      const cell=guideCell(out,i%2,Math.floor(i/2)),[x,y,z]=cell.position,[sx,,sz]=out.structure.size;
+      assert.equal(out.structure.blocks[(y*sz+z)*sx+x],cell.index);
+      assert.equal(cell.id,'minecraft:stone');
+    }
+  }
+});
 test('aspect fit obeys both pixel and edge budgets', () => {
   for (const [w,h] of [[10000,10000],[1,10000],[10000,1],[213,157]]) {
     const fitted=fitAspect(w,h,w,'width');
@@ -107,6 +125,23 @@ test('voxel shell and enclosed fill use exact dense YZX positions, fixed mode wo
   assert.equal(shell.blocks[(3*8+3)*8+3],0); assert.equal(filled.blocks[(3*8+3)*8+3],1);
   const open=voxelizeModel(cube(true),{...voxelSettings,solid:true},[]);
   assert.equal(open.blocks[(3*8+3)*8+3],0,'open model must not be box-filled');
+});
+test('angled sheet covers every crossed voxel independently of triangulation and winding (#40)', () => {
+  const [a,b,c,d]=[[0,0,0],[32,0,9],[32,23,16],[0,23,7]];
+  const opts={...voxelSettings,resolution:33};
+  const sheet=voxelizeModel(mesh([a,b,c,c,d,a]),opts,[]);
+  assert.deepEqual(sheet.size,[33,24,17]);
+  const missing = new Set();
+  for (let i=0;i<320;i++) for (let j=0;j<230;j++) {
+    const x=(i+.25)/10, y=(j+.25)/10, z=x*9/32+y*7/23;
+    const idx = (Math.round(y)*17+Math.round(z))*33+Math.round(x);
+    if (!sheet.blocks[idx]) missing.add(idx);
+  }
+  assert.equal(missing.size,0,'sampling gaps along a single connected surface');
+  assert.deepEqual(sheet.blocks,voxelizeModel(mesh([b,a,d,d,c,b]),opts,[]).blocks);
+  const colored=voxelizeModel(mesh([a,b,c,c,d,a]),{...opts,useColors:true},[block('white_wool',255)]);
+  assert.equal(colored.blockCount,sheet.blockCount);
+  assert.ok(sheet.blockCount < 2*33*24, 'surface must not fill a bounding box');
 });
 test('three-axis rotation is X then Y then Z and keeps proportional dimensions', () => {
   const source=cube(false,[3,2,1]);

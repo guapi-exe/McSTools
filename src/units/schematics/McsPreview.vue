@@ -38,7 +38,7 @@ onBeforeUnmount(() => { epoch++; observer?.disconnect(); url.value = undefined; 
 <template>
   <div ref="host" class="mcs-preview" aria-hidden="true">
     <img v-if="url && !failed" :src="url" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" @error="failed = true">
-    <v-icon v-else icon="mdi-cube-outline" size="32" class="text-medium-emphasis" />
+    <slot v-else><v-icon icon="mdi-cube-outline" size="32" class="text-medium-emphasis" /></slot>
   </div>
 </template>
 

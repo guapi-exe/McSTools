@@ -6,8 +6,30 @@ on:
       - "v*"
   workflow_dispatch:
 
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.draft.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate version and prepare one shared draft
+        id: draft
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { prepareDraft } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/updater.mjs`)
+            return prepareDraft(github.rest.repos, context.repo, process.env.GITHUB_REF_NAME)
+
   release:
+    needs: prepare
     permissions:
       contents: write
     strategy:
@@ -36,7 +58,7 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.0-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.0-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf squashfs-tools
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Build the app
@@ -47,15 +69,45 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "MCSTools v__VERSION__"
-          releaseBody: "See the assets to download and install this version."
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          includeUpdaterJson: false
+          retryAttempts: 2
 
-      - name: Upload assets
+      - name: Verify AppImage uses the host Wayland client
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          (( ${#images[@]} > 0 ))
+          for image in "${images[@]}"; do
+            offset=$("$image" --appimage-offset)
+            entries=$(unsquashfs -offset "$offset" -ls "$image")
+            grep -Eq '/WebKitWebProcess$' <<< "$entries"
+            if grep -Eq '/libwayland-client\.so(\.|$)' <<< "$entries"; then
+              echo "::error::AppImage bundles libwayland-client from the build host"
+              exit 1
+            fi
+          done
+
+  publish:
+    needs: [prepare, release]
+    runs-on: ubuntu-24.04
+    concurrency: desktop-stable-feed
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install updater signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+      - name: Verify all downloads, publish opted-in release and promote updater
+        uses: actions/github-script@v8
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # 运行自己的脚本
-        run: node scripts/updater.mjs
-        
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        with:
+          script: |
+            const { finishRelease } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/updater.mjs`)
+            await finishRelease(github.rest.repos, context.repo, process.env.GITHUB_REF_NAME, Number(process.env.RELEASE_ID))

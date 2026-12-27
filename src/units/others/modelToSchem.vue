@@ -6,13 +6,21 @@ import {ensureMapArtData, mapArtData} from '../../modules/map_art/map_art_data'
 import {loadLocalModel, disposeModel} from '../../modules/toolbox/model-loader'
 import {runVoxelModel} from '../../modules/toolbox/model-client'
 import {defaultColorSettings, type GeneratedStructure, type RGB, type ToolBlock, type VoxelSettings} from '../../modules/toolbox/types'
-import ToolModelPreview from './ToolModelPreview.vue'
+const ToolModelPreview = defineAsyncComponent(() => import('./ToolModelPreview.vue'))
 
 const {t: $t, locale} = useI18n()
 
 const ToolPalettePicker = defineAsyncComponent(() => import('./ToolPalettePicker.vue'))
 const GeneratedBlueprintExport = defineAsyncComponent(() => import('./GeneratedBlueprintExport.vue'))
-const files = ref<File[]>([]), name = ref('model'), selectedBlocks = ref<string[]>([])
+const name = ref('model'), selectedBlocks = ref<string[]>([])
+const modelInput = ref<HTMLInputElement>()
+const controlPanel = ref<'base' | 'rotation' | 'color'>('base')
+function chooseFiles(event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const selected = Array.from(input.files ?? [])
+  input.value = ''
+  if (selected.length) void loadFiles(selected)
+}
 const model = shallowRef<Awaited<ReturnType<typeof loadLocalModel>>>()
 const result = shallowRef<GeneratedStructure>()
 const settings = reactive<VoxelSettings>({...defaultColorSettings, resolution: 64, solid: false, useColors: true, blockId: 'minecraft:stone', rotateX: 0, rotateY: 0, rotateZ: 0})
@@ -39,7 +47,6 @@ watch(settings, dirty, {flush:'sync'})
 watch(selectedBlocks, dirty, {flush:'sync'})
 async function loadFiles(input: File[] | File | null | undefined) {
   const next = Array.isArray(input) ? input : input ? [input] : []
-  files.value = next
   cancelLoad(); cancelGeneration(); error.value = ''
   if (!next.length) {
     disposeModel(model.value?.object); model.value = undefined; result.value = undefined; stale.value = false; mode.value = 'source'
@@ -103,76 +110,106 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <v-row no-gutters class="model-editor-row" data-testid="model-tool">
-    <v-col cols="12" md="4" class="pa-4 config-column">
-      <div class="model-config">
-        <div class="model-drop rounded-lg pa-3 mb-4" :class="{'is-dragging': dragging}" @dragover.prevent="dragging = true" @dragleave.prevent="dragging = false" @drop.prevent="drop">
-          <v-file-input :model-value="files" multiple show-size chips clearable density="compact" variant="outlined" :label="$t('desktop.modelFiles')" accept=".obj,.mtl,.stl,.gltf,.glb,.bin,.png,.jpg,.jpeg,.webp" :disabled="showExport" :loading="loading" hide-details @update:model-value="loadFiles"/>
-          <p class="text-caption text-medium-emphasis mt-2">{{ $t('desktop.modelFilesNote') }}</p>
-          <v-btn v-if="loading" size="small" variant="text" color="warning" @click="cancelLoad">{{ $t('desktop.cancelRead') }}</v-btn>
-          <p v-if="model" class="text-caption mt-2" data-testid="model-loaded">{{ $t('desktop.modelLoaded', {name: model.name, count: model.triangleCount.toLocaleString()}) }}</p>
-        </div>
-        <v-text-field v-model="name" :label="$t('desktop.outputName')" density="compact" hide-details class="mb-4" :disabled="showExport"/>
-        <v-number-input v-model="settings.resolution" :label="$t('desktop.resolution')" :min="8" :max="128" :step="8" density="compact" :disabled="showExport" control-variant="split" hide-details/>
-        <p class="text-caption text-medium-emphasis mt-2 mb-3">{{ $t('desktop.resolutionNote') }}</p>
-        <v-switch v-model="settings.solid" :label="$t('desktop.fillSolid')" color="primary" density="compact" hide-details :disabled="showExport"/>
-        <p class="text-caption text-medium-emphasis mb-2">{{ $t('desktop.fillNote') }}</p>
-        <v-switch v-model="settings.useColors" :label="$t('desktop.modelMatch')" color="primary" density="compact" hide-details :disabled="showExport"/>
-        <v-autocomplete v-model="settings.blockId" :items="allBlocks" item-title="label" item-value="id" :label="settings.useColors ? $t('desktop.fillBlock') : $t('desktop.uniformBlock')" density="compact" hide-details class="my-3" :disabled="showExport"/>
-        <ToolPalettePicker v-if="settings.useColors" v-model="selectedBlocks" :disabled="!ready || showExport"/>
-        <v-expansion-panels variant="accordion" class="mt-3">
-          <v-expansion-panel :title="$t('desktop.modelRotation')">
-            <v-expansion-panel-text>
-              <div v-for="axis in (['X','Y','Z'] as const)" :key="axis" class="mb-3">
-                <v-text-field v-model.number="settings[`rotate${axis}`]" type="number" :label="$t('desktop.axisRotation', {axis})" density="compact" hide-details :disabled="showExport"/>
-                <div class="d-flex flex-wrap ga-1 mt-1"><v-btn v-for="angle in [0,90,180,270]" :key="angle" size="x-small" variant="tonal" :disabled="showExport" @click="settings[`rotate${axis}`] = angle">{{ angle }}°</v-btn></div>
-              </div>
-              <p class="text-caption text-medium-emphasis">{{ $t('desktop.rotationNote') }}</p>
-            </v-expansion-panel-text>
-          </v-expansion-panel>
-          <v-expansion-panel :title="$t('desktop.colorMatching')" :disabled="!settings.useColors">
-            <v-expansion-panel-text>
-              <v-select v-model="settings.match" :items="[{title:$t('desktop.oklab'),value:'oklab'},{title:$t('desktop.rgb'),value:'rgb'},{title:$t('desktop.weighted'),value:'weighted'},{title:'Redmean',value:'redmean'}]" :label="$t('desktop.matchMode')" density="compact" :disabled="showExport"/>
-              <v-slider v-model="settings.brightness" :label="$t('desktop.brightness')" :min=".5" :max="1.5" :step=".05" thumb-label :disabled="showExport"/>
-              <v-slider v-model="settings.contrast" :label="$t('desktop.contrast')" :min=".5" :max="1.5" :step=".05" thumb-label :disabled="showExport"/>
-              <v-slider v-model="settings.saturation" :label="$t('desktop.saturation')" :min="0" :max="2" :step=".05" thumb-label :disabled="showExport"/>
-              <v-slider v-model="settings.gamma" label="Gamma" :min=".5" :max="2" :step=".05" thumb-label :disabled="showExport"/>
-            </v-expansion-panel-text>
-          </v-expansion-panel>
-        </v-expansion-panels>
-        <div class="model-actions pt-4">
-          <v-btn color="info" variant="tonal" block prepend-icon="mdi-cube-scan" :disabled="!model || !ready || loading || generating || showExport" @click="generate">{{ $t('desktop.generatePreview') }}</v-btn>
-          <v-btn color="primary" block prepend-icon="mdi-export" :disabled="!model || !ready || loading || generating || showExport" @click="showExport = true">{{ $t('desktop.exportVersion') }}</v-btn>
-        </div>
+  <div class="model-editor-row generator-layout" data-testid="model-tool" :class="{'is-dragging':dragging}"
+       @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="drop">
+    <input ref="modelInput" type="file" multiple hidden accept=".obj,.mtl,.stl,.gltf,.glb,.bin,.png,.jpg,.jpeg,.webp" @change="chooseFiles" />
+    <aside class="config-column generator-inspector">
+      <v-btn-toggle v-model="controlPanel" mandatory class="config-tabs">
+        <v-btn value="base">{{ $t('desktop.mapSetup') }}</v-btn>
+        <v-btn value="rotation">{{ $t('desktop.imageRotation') }}</v-btn>
+        <v-btn value="color" :disabled="!settings.useColors">{{ $t('desktop.imageTune') }}</v-btn>
+      </v-btn-toggle>
+      <div class="model-config inspector-body" :key="controlPanel">
+        <template v-if="controlPanel === 'base'">
+          <div v-if="model" class="loaded-model">
+            <button type="button" data-testid="model-loaded" :title="`${model.name} · ${$t('desktop.modelFiles')}`" @click="modelInput?.click()">
+              <v-icon icon="mdi-cube-outline" size="22" /><span class="ui-truncate">{{ $t('desktop.modelLoaded', {name: model.name, count: model.triangleCount.toLocaleString()}) }}</span>
+            </button>
+            <v-btn size="small" variant="text" icon="mdi-close" :aria-label="$t('desktop.close')" @click="loadFiles([])" />
+          </div>
+          <v-text-field v-model="name" :label="$t('desktop.outputName')" density="compact" hide-details :disabled="showExport"/>
+          <v-number-input v-model="settings.resolution" :label="$t('desktop.resolution')" :title="$t('desktop.resolutionNote')" :min="8" :max="128" :step="8" density="compact" :disabled="showExport" control-variant="split" hide-details/>
+          <div class="model-switches">
+            <v-switch v-model="settings.solid" :label="$t('desktop.fillSolid')" :title="$t('desktop.fillNote')" density="compact" hide-details :disabled="showExport"/>
+            <v-switch v-model="settings.useColors" :label="$t('desktop.modelMatch')" density="compact" hide-details :disabled="showExport"/>
+          </div>
+          <v-autocomplete v-if="settings.solid || !settings.useColors" v-model="settings.blockId" :items="allBlocks" item-title="label" item-value="id" :label="settings.useColors ? $t('desktop.fillBlock') : $t('desktop.uniformBlock')" density="compact" hide-details :disabled="showExport"/>
+          <ToolPalettePicker v-if="settings.useColors" v-model="selectedBlocks" :disabled="!ready || showExport"/>
+        </template>
+        <template v-else-if="controlPanel === 'rotation'">
+          <div v-for="axis in (['X','Y','Z'] as const)" :key="axis" class="rotate-axis">
+            <v-text-field v-model.number="settings[`rotate${axis}`]" type="number" :label="$t('desktop.axisRotation', {axis})" density="compact" hide-details :disabled="showExport"/>
+            <v-btn-toggle v-model="settings[`rotate${axis}`]" mandatory>
+              <v-btn v-for="angle in [0,90,180,270]" :key="angle" :value="angle" :disabled="showExport">{{ angle }}°</v-btn>
+            </v-btn-toggle>
+          </div>
+        </template>
+        <template v-else>
+          <v-select v-model="settings.match" :items="[{title:$t('desktop.oklab'),value:'oklab'},{title:$t('desktop.rgb'),value:'rgb'},{title:$t('desktop.weighted'),value:'weighted'},{title:'Redmean',value:'redmean'}]" :label="$t('desktop.matchMode')" hide-details :disabled="showExport"/>
+          <v-slider v-for="key in (['brightness','contrast','saturation','gamma'] as const)" :key="key" v-model="settings[key]" :label="key === 'gamma' ? 'Gamma' : $t(`desktop.${key}`)" :min="key === 'saturation' ? 0 : .5" :max="key === 'brightness' || key === 'contrast' ? 1.5 : 2" :step=".05" hide-details color="primary" :disabled="showExport">
+            <template #append>{{ settings[key].toFixed(2) }}</template>
+          </v-slider>
+        </template>
       </div>
-    </v-col>
-    <v-col cols="12" md="8" class="pa-4 preview-column">
-      <v-alert v-if="error" type="error" variant="tonal" closable class="mb-3" role="alert" @click:close="error = ''">{{ error }}</v-alert>
-      <div class="d-flex flex-wrap align-center ga-2 mb-3">
-        <v-btn-toggle v-model="mode" mandatory color="primary" density="compact" variant="tonal"><v-btn value="source">{{ $t('desktop.sourceModel') }}</v-btn><v-btn value="blocks">{{ $t('desktop.blockPreview') }}</v-btn></v-btn-toggle>
-        <v-chip v-if="stale && result" color="warning" size="small">{{ $t('desktop.modelStale') }}</v-chip>
-        <v-spacer/><v-btn v-if="generating" color="warning" variant="tonal" size="small" @click="cancelGeneration">{{ $t('desktop.cancelGeneration') }}</v-btn>
+      <div class="model-actions inspector-footer">
+        <v-btn variant="outlined" :disabled="!model || !ready || loading || generating || showExport" @click="generate">{{ $t('desktop.generatePreview') }}</v-btn>
+        <v-btn color="primary" variant="flat" prepend-icon="mdi-export" :title="$t('desktop.exportVersion')" :disabled="!model || !ready || loading || generating || showExport" @click="showExport = true">{{ $t('mapImage2d.exportSchematic') }}</v-btn>
       </div>
-      <v-progress-linear v-if="generating" :model-value="progress" color="primary" height="18" class="mb-3"><span class="text-caption">{{ $t('desktop.generating', {progress}) }}</span></v-progress-linear>
-      <ToolModelPreview :model="model?.object" :structure="result" :mode="mode" :rotation="rotation"/>
-      <v-card v-if="result" variant="tonal" class="mt-3 pa-3" data-testid="model-result">
-        <div class="d-flex flex-wrap ga-3 text-body-2"><strong>{{ $t('desktop.blockCount', {count: result.blockCount.toLocaleString()}) }}</strong><span>{{ result.size.join(' × ') }}</span><span>{{ $t('desktop.materialCount', {count: Object.keys(result.counts).length}) }}</span></div>
-        <div class="d-flex flex-wrap ga-2 mt-2"><v-chip v-for="[id,count] in materials" :key="id" size="small" :title="id">{{ labels.get(id) || id.replace('minecraft:','') }} · {{ count.toLocaleString() }}</v-chip></div>
-        <p class="text-caption text-medium-emphasis mt-2">{{ $t('desktop.modelMaterialsNote') }}</p>
-      </v-card>
-    </v-col>
+    </aside>
+    <section class="preview-column generator-stage">
+      <v-alert v-if="error" type="error" variant="tonal" closable class="ma-3 flex-grow-0" role="alert" @click:close="error = ''">{{ error }}</v-alert>
+      <div v-if="loading || generating" class="generator-bar">
+        <v-progress-linear :indeterminate="loading" :model-value="progress" color="primary" height="4"/>
+        <span v-if="generating">{{ $t('desktop.generating', {progress}) }}</span>
+        <v-spacer/>
+        <v-btn variant="text" @click="loading ? cancelLoad() : cancelGeneration()">{{ $t(loading ? 'desktop.cancelRead' : 'desktop.cancelGeneration') }}</v-btn>
+      </div>
+      <div v-if="!model" class="model-drop ui-board">
+        <button type="button" class="generator-upload" :disabled="loading" @click="modelInput?.click()">
+          <v-icon icon="mdi-cube-scan" size="40" />
+          <strong>{{ $t('desktop.modelFiles') }}</strong>
+          <span>OBJ · STL · GLTF · GLB</span>
+        </button>
+        <p class="ui-muted">{{ $t('desktop.modelFilesNote') }}</p>
+      </div>
+      <ToolModelPreview v-else :model="model.object" :structure="result" :mode="mode" :rotation="rotation">
+        <template #mode>
+          <v-btn-toggle v-model="mode" mandatory :title="$t('desktop.modelPreviewNote')">
+            <v-btn value="source">{{ $t('desktop.sourceModel') }}</v-btn>
+            <v-btn value="blocks" :disabled="!result">{{ $t('desktop.blockPreview') }}</v-btn>
+          </v-btn-toggle>
+        </template>
+      </ToolModelPreview>
+      <div v-if="result" class="generator-status" data-testid="model-result">
+        <div class="workspace-actions">
+          <strong>{{ $t('desktop.blockCount', {count: result.blockCount.toLocaleString()}) }}</strong>
+          <span>{{ result.size.join(' × ') }}</span>
+          <span v-if="stale" class="text-warning">{{ $t('desktop.modelStale') }}</span>
+        </div>
+        <v-menu location="top end" :close-on-content-click="false">
+          <template #activator="{props}"><v-btn v-bind="props" variant="tonal" color="primary" append-icon="mdi-chevron-up">{{ $t('desktop.materialCount', {count: Object.keys(result.counts).length}) }}</v-btn></template>
+          <v-card max-width="350" class="pa-4">
+            <div v-for="[id,count] in materials" :key="id" class="section-heading py-1"><span :title="id">{{ labels.get(id) || id.replace('minecraft:','') }}</span><strong>{{ count.toLocaleString() }}</strong></div>
+            <p class="ui-muted mt-2">{{ $t('desktop.modelMaterialsNote') }}</p>
+          </v-card>
+        </v-menu>
+      </div>
+    </section>
     <GeneratedBlueprintExport v-if="showExport" :prepare="prepareExport" @close="closeExport"/>
-  </v-row>
+  </div>
 </template>
 
 <style scoped>
-.model-editor-row { min-width: 0; align-items: stretch; color: rgb(var(--v-theme-on-surface)); }
-.config-column, .preview-column { min-width: 0; }
-.model-config { max-height: calc(100dvh - 150px); overflow-y: auto; padding-right: 6px; scrollbar-gutter: stable; }
-.model-drop { border: 1px dashed rgba(var(--v-theme-on-surface), .28); transition: background-color 120ms; }
-.model-drop.is-dragging { background: rgba(var(--v-theme-primary), .1); }
-.model-actions { display: grid; gap: 10px; }
-@media (max-width: 959px) { .model-config { max-height: none; padding-right: 0; } }
-@media (prefers-reduced-motion: reduce) { .model-drop { transition: none; } }
+.model-editor-row.is-dragging { outline: 2px solid var(--ui-accent); outline-offset: -3px; }
+.model-drop { flex: 1; display: grid; align-content: center; justify-items: center; gap: 18px; }
+.model-drop p { width: min(76%, 414px); font-size: .88rem; }
+.loaded-model, .loaded-model button:first-child { display: flex; align-items: center; gap: 10px; }
+.loaded-model button:first-child { flex: 1; min-width: 0; font-size: .88rem; text-align: start; }
+.rotate-axis { display: grid; gap: 8px; }
+.generator-stage { overflow-y: auto; }
+@media (max-height: 680px) {
+  .generator-inspector .model-config { gap: 10px; padding-block: 10px; }
+  .model-switches :deep(.v-selection-control) { min-height: 35px; }
+}
 </style>
 

@@ -1,3 +1,3 @@
 body, body *:not(.jsoneditor-code, .cm-editor, .monaco-editor, pre, code, textarea) {
-    font-family: 'CustomFont', sans-serif !important;
+    font-family: 'CustomFont', 'Segoe UI Variable', 'Segoe UI', system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif !important;
 }

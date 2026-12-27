@@ -2,9 +2,9 @@
 import {defineAsyncComponent, onMounted, ref, watch} from 'vue'
 import {onBeforeRouteLeave, useRouter} from "vue-router";
 import {navigationGuard} from "../modules/navigation.ts";
-import { activeTab } from "../modules/layout.ts"
 import 'vue-json-pretty/lib/styles.css';
 import toolsSchematic from '../units/tools/toolsSchematic.vue';
+import BlueprintImporter from '../units/schematics/BlueprintImporter.vue'
 import { useI18n } from 'vue-i18n';
 
 // Keep the first (common) tool in the route chunk, and load expensive panels
@@ -31,6 +31,13 @@ import {
 
 const { t } = useI18n()
 const router = useRouter()
+const toolTabs = [
+  ['schematic', 'mdi-text-box-outline'], ['history', 'mdi-history'],
+  ['split', 'mdi-view-grid-plus-outline'], ['replace', 'mdi-swap-horizontal'],
+  ['convert', 'mdi-file-sync-outline'], ['data', 'mdi-code-braces'],
+  ['stats', 'mdi-chart-box-outline'], ['threeD', 'mdi-cube-scan'],
+]
+const goToLibrary = () => router.push({name: 'schematic', query: {source: 'local'}})
 
 // VWindow uses v-show for inactive panels, so mounting every tool at once
 // makes entering the tools page needlessly expensive.  Create a panel on its
@@ -69,54 +76,26 @@ onMounted(async() => {
 </script>
 
 <template>
-  <div class="page-view">
-    <v-row no-gutters
-           class="mb-4 animate-row"
-    >
-    <v-col>
-      <v-card class="mx-auto overflow-auto h-auto v-theme--custom text-primary" elevation="2" >
-        <v-toolbar density="compact" class="bg-surface-container pa-3">
-          <v-toolbar-title>
-            <v-icon icon="mdi-tools" class="mr-2 text-medium-emphasis"></v-icon>
-            <span class="text-h6 text-medium-emphasis">{{ t('tools.title') }}</span>
-            <v-chip
-                v-if="schematic_id != undefined"
-                color="orange-lighten-4"
-                class="text-orange-darken-4 "
-            >
-              <v-icon start icon="mdi-cube"></v-icon>
-              {{ t('tools.schematicId', { id: schematic_id }) }}
-            </v-chip>
-            <v-chip
-                v-else
-                color="red-orange-darken-4 text-medium-emphasis"
-            >
-              <v-icon start icon="mdi-cube"></v-icon>
-              {{ t('tools.noSchematic') }}
-            </v-chip>
-          </v-toolbar-title>
-          <v-btn class="text-medium-emphasis" variant="text" icon="mdi-cloud-upload" :title="t('tools.upload')" @click="router.push('/home');activeTab = 'home'"/>
-
-          <v-divider vertical inset class="mx-4"/>
-
-          <v-tabs v-model="activeTools"
-                  align-tabs="center"
-                  color="blue-lighten-1"
-                  :disabled="!schematicData"
-          >
-            <v-tab value="schematic" class="text-medium-emphasis">{{ t('tools.tabs.schematic') }}</v-tab>
-            <v-tab value="history" class="text-medium-emphasis">{{ t('tools.tabs.history') }}</v-tab>
-            <v-tab value="split" class="text-medium-emphasis">{{ t('tools.tabs.split') }}</v-tab>
-            <v-tab value="replace" class="text-medium-emphasis">{{ t('tools.tabs.replace') }}</v-tab>
-            <v-tab value="convert" class="text-medium-emphasis">{{ t('tools.tabs.convert') }}</v-tab>
-            <v-tab value="data" class="text-medium-emphasis">{{ t('tools.tabs.data') }}</v-tab>
-            <v-tab value="stats" class="text-medium-emphasis">{{ t('tools.tabs.stats') }}</v-tab>
-            <v-tab value="threeD" class="text-medium-emphasis">{{ t('tools.tabs.threeD') }}</v-tab>
-          </v-tabs>
-        </v-toolbar>
+  <div class="page-view editor-page" :class="{'preview-active': activeTools === 'threeD'}">
+    <BlueprintImporter v-slot="{pick, pickFolder, busy}" class="workspace-sheet editor-panel" @imported="goToLibrary">
+      <header class="workspace-header">
+        <h1>{{ t('tools.title') }}</h1>
+        <div v-if="schematic_id != null" class="editor-source">
+          <v-icon icon="mdi-chevron-right" size="18" />
+          <span class="ui-truncate" :title="schematicData?.name">{{ schematicData?.name }}</span>
+          <span class="source-id" :title="t('tools.schematicId', {id: schematic_id})">#{{ schematic_id }}</span>
+        </div>
+        <div class="workspace-actions ml-auto">
+          <v-btn prepend-icon="mdi-folder-open-outline" variant="outlined" @click="goToLibrary">{{ t('desktop.openLibrary') }}</v-btn>
+          <v-btn prepend-icon="mdi-plus" variant="flat" color="primary" :loading="busy" @click="pick">{{ t('desktop.importBlueprint') }}</v-btn>
+        </div>
+      </header>
+      <v-tabs v-if="schematic_id != null" v-model="activeTools" class="workspace-tabs" show-arrows :disabled="!schematicData">
+        <v-tab v-for="[tab, icon] in toolTabs" :key="tab" :value="tab" :prepend-icon="icon">{{ t(`tools.tabs.${tab}`) }}</v-tab>
+      </v-tabs>
         <!-- No transition on purpose: the tool panels are heavy (stats table,
              JSON editor) and the editor should switch tabs instantly. -->
-        <v-window v-if="schematicData && schematic_id != undefined" :key="schematic_id" v-model="activeTools" :transition="false" :reverse-transition="false">
+        <v-window v-if="schematicData && schematic_id != undefined" :key="schematic_id" v-model="activeTools" :touch="false">
           <v-window-item value="schematic">
             <toolsSchematic v-if="loadedToolTabs.schematic" :data="schematicData"/>
           </v-window-item>
@@ -153,14 +132,33 @@ onMounted(async() => {
             <v-btn class="mt-3" variant="outlined" @click="reloadSchematic">{{ t('desktop.retry') }}</v-btn>
           </v-alert>
           <template v-else-if="schematic_id != undefined"><v-progress-linear indeterminate color="primary" class="mb-3"/>{{ t('toolsData.loading') }}</template>
-          <template v-else>{{ t('tools.noSchematic') }}</template>
+          <div v-else class="editor-empty">
+            <button type="button" class="empty-drop" :disabled="busy" @click="pick">
+              <v-icon icon="mdi-cube-scan" size="48"/>
+              <strong>{{ t('desktop.dropBlueprint') }}</strong>
+            </button>
+            <div class="workspace-actions">
+              <v-btn color="primary" variant="flat" prepend-icon="mdi-folder-open-outline" @click="goToLibrary">{{ t('desktop.openBlueprint') }}</v-btn>
+              <v-btn variant="outlined" prepend-icon="mdi-folder-plus-outline" :disabled="busy" @click="pickFolder">{{ t('desktop.importFolder') }}</v-btn>
+            </div>
+          </div>
         </div>
-      </v-card>
-    </v-col>
-  </v-row>
+    </BlueprintImporter>
   </div>
 </template>
 
 <style scoped>
-
+.editor-page { height: 100%; }
+.editor-panel { height: 100%; overflow: hidden; }
+.editor-source { display: flex; align-items: center; min-width: 0; flex: 1; gap: 10px; font-weight: 540; }
+.editor-source > .v-icon { color: var(--ui-muted); margin-left: -7px; }
+.source-id { font-size: .82rem; padding: 2px 7px; background: var(--ui-soft); color: var(--ui-muted); border-radius: 5px; }
+.editor-empty { display: grid; place-items: center; align-content: center; min-height: 58vh; gap: 22px; color: var(--ui-muted); }
+.empty-drop { display: grid; justify-items: center; gap: 16px; color: var(--ui-accent); padding: 54px clamp(30px,12vw,180px); border: 1px dashed var(--ui-edge); border-radius: 16px; background: var(--ui-canvas); }
+.empty-drop:hover { background: var(--ui-tint); }
+@media (max-width: 1280px) {
+  .workspace-tabs .v-tab { padding-inline: 10px; }
+  .workspace-tabs :deep(.v-btn__prepend) { display: none; }
+}
+@media (max-width: 720px) { .editor-source { flex: 1 0 100%; order: 3; } }
 </style>

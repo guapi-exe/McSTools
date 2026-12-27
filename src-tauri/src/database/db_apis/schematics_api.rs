@@ -4,23 +4,32 @@ use anyhow::Result;
 use r2d2::PooledConnection;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
+use std::collections::HashMap;
 use tauri::State;
 
-pub fn delete_schematic_data(
-    conn: &mut PooledConnection<SqliteConnectionManager>,
-    id: i64,
-) -> Result<i64> {
+/// Mark only the requested library entries as deleted, never touch the files.
+/// A stale or invalid selection rolls back, including the local library counter.
+pub(crate) fn soft_delete_selection(conn: &mut rusqlite::Connection, ids: &[i64]) -> Result<usize> {
+    anyhow::ensure!(
+        !ids.is_empty() && ids.iter().all(|id| *id > 0),
+        "invalid blueprint selection"
+    );
+    let unique = ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
     let tx = conn.transaction()?;
-    tx.execute(
-        r#"UPDATE schematics
-        SET is_deleted = TRUE,
-            updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-        WHERE id = ?
-        AND is_deleted = FALSE"#,
-        params![id],
+    let changed = tx.execute(
+        "UPDATE schematics SET is_deleted=TRUE, updated_at=strftime('%Y-%m-%d %H:%M:%f', 'now')
+         WHERE is_deleted=FALSE AND id IN (SELECT value FROM json_each(?1))",
+        [serde_json::to_string(&unique)?],
     )?;
+    anyhow::ensure!(changed == unique.len(), "蓝图库已更改，请刷新后重新选择");
+    anyhow::ensure!(tx.execute(
+        "UPDATE user_data SET schematics=(SELECT COUNT(*) FROM schematics WHERE is_deleted=FALSE) WHERE id=1", [],
+    )? == 1, "local user counter is missing");
     tx.commit()?;
-    Ok(id)
+    Ok(changed)
 }
 
 pub fn update_schematic(
@@ -149,7 +158,7 @@ pub fn update_schematic_game_version(
 }
 
 pub fn new_schematic(
-    mut conn: &mut PooledConnection<SqliteConnectionManager>,
+    conn: &mut PooledConnection<SqliteConnectionManager>,
     schematic: Schematic,
 ) -> Result<i64> {
     let tx = conn.transaction()?;
@@ -206,7 +215,7 @@ pub fn find_schematic(conn: &rusqlite::Connection, id: i64) -> Result<Schematic>
 }
 
 pub fn get_schematic_version(
-    mut conn: &mut PooledConnection<SqliteConnectionManager>,
+    conn: &mut PooledConnection<SqliteConnectionManager>,
     id: i64,
 ) -> Result<i32> {
     let tx = conn.transaction()?;
@@ -244,6 +253,13 @@ pub fn get_schematic(db: State<'_, DatabaseState>, id: i64) -> Result<Schematic,
     let schematic = find_schematic(&mut conn, id);
     Ok(schematic.map_err(|e| e.to_string())?)
 }
+// Folder names and labels are literal comma-delimited entries, not LIKE
+// expressions. json_quote also preserves quotes and backslashes in old labels.
+const CATEGORY_FILTER: &str = r#"(?2 = '' OR EXISTS (
+    SELECT 1 FROM json_each('[' || replace(json_quote(COALESCE(schematic_tags,'')), ',', '","') || ']') j
+    WHERE trim(j.value) = ?2
+))"#;
+
 #[tauri::command]
 pub fn get_schematics(
     db: State<'_, DatabaseState>,
@@ -260,7 +276,7 @@ pub fn get_schematics(
     let page = page.max(1);
     let page_size = page_size.clamp(1, 100);
 
-    let offset = (page - 1) * page_size;
+    let offset = i64::from(page - 1) * i64::from(page_size);
 
     let search_pattern = if filter.is_empty() {
         "".to_string()
@@ -268,12 +284,7 @@ pub fn get_schematics(
         format!("%{}%", filter)
     };
 
-    let classification_pattern = if classification_filter.is_empty() {
-        "".to_string()
-    } else {
-        format!("%{}%", classification_filter)
-    };
-
+    let classification_pattern = classification_filter.trim();
     // -1 / "" mean "no filter" for the optional dimension filters.
     let type_param = schematic_type.unwrap_or(-1);
     let version_param = game_version.unwrap_or_default();
@@ -290,14 +301,16 @@ pub fn get_schematics(
         _ => "DESC",
     };
 
-    let where_clause = r#"
+    let where_clause = format!(
+        r#"
         WHERE
             is_deleted = FALSE
-            AND (?2 = '' OR schematic_tags LIKE ?2)
+            AND {CATEGORY_FILTER}
             AND (?1 = '' OR name LIKE ?1 OR description LIKE ?1 OR schematic_tags LIKE ?1)
             AND (?3 < 0 OR type = ?3)
             AND (?4 = '' OR game_version = ?4)
-    "#;
+    "#
+    );
 
     let total: i64 = conn
         .query_row(
@@ -312,8 +325,10 @@ pub fn get_schematics(
         )
         .map_err(|e| e.to_string())?;
 
+    // Many imports share a timestamp or name. Never split a tie differently
+    // across LIMIT/OFFSET requests, even when SQLite changes the query plan.
     let sql = format!(
-        r#"SELECT * FROM schematics {where_clause} ORDER BY {sort_column} {sort_direction} LIMIT ?5 OFFSET ?6"#
+        r#"SELECT * FROM schematics {where_clause} ORDER BY {sort_column} {sort_direction}, id {sort_direction} LIMIT ?5 OFFSET ?6"#
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
@@ -365,8 +380,8 @@ pub fn get_schematics(
 pub fn delete_schematic_database(db: State<'_, DatabaseState>, id: i64) -> Result<i64, String> {
     let mut conn = db.0.get().map_err(|e| e.to_string())?;
 
-    let new = delete_schematic_data(&mut conn, id).map_err(|e| e.to_string())?;
-    Ok(new)
+    soft_delete_selection(&mut conn, &[id]).map_err(|e| e.to_string())?;
+    Ok(id)
 }
 
 #[tauri::command]
@@ -377,13 +392,7 @@ pub fn count_schematics(
 ) -> Result<i64, String> {
     let conn = db.0.get().map_err(|e| e.to_string())?;
 
-    // 如果传空字符串，就表示不过滤 classification
-    let filter_pattern = if classification_filter.is_empty() {
-        "".to_string()
-    } else {
-        format!("%{}%", classification_filter)
-    };
-
+    let filter_pattern = classification_filter.trim();
     // Same text matching as get_schematics so counts stay consistent with the
     // list when a search keyword is active.
     let keyword = filter.unwrap_or_default();
@@ -394,24 +403,150 @@ pub fn count_schematics(
     };
 
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             r#"
             SELECT COUNT(*) FROM schematics
             WHERE
-                (?1 = '' OR schematic_tags LIKE ?1)
-                AND (?2 = '' OR name LIKE ?2 OR description LIKE ?2 OR schematic_tags LIKE ?2)
+                {CATEGORY_FILTER}
+                AND (?1 = '' OR name LIKE ?1 OR description LIKE ?1 OR schematic_tags LIKE ?1)
                 AND is_deleted = FALSE
-            "#,
-        )
+            "#
+        ))
         .map_err(|e| e.to_string())?;
 
     let count: i64 = stmt
-        .query_row(rusqlite::params![filter_pattern, search_pattern], |row| {
+        .query_row(rusqlite::params![search_pattern, filter_pattern], |row| {
             row.get(0)
         })
         .map_err(|e| e.to_string())?;
 
     Ok(count)
+}
+
+fn category_counts(
+    conn: &rusqlite::Connection,
+    categories: &[String],
+) -> Result<HashMap<String, i64>> {
+    // Expand each distinct tag set once, not once per requested category per row.
+    // DISTINCT avoids counting a blueprint twice for a repeated tag.
+    let mut stmt = conn.prepare(
+        r#"
+        WITH tag_sets AS MATERIALIZED (
+            SELECT COALESCE(schematic_tags,'') AS tags, COUNT(*) AS n FROM schematics
+            WHERE is_deleted = FALSE GROUP BY COALESCE(schematic_tags,'')
+        ), expanded AS (
+            SELECT DISTINCT tags, trim(j.value) AS tag, n FROM tag_sets,
+            json_each('[' || replace(json_quote(tags), ',', '","') || ']') j
+        ), totals AS (
+            SELECT tag, SUM(n) AS n FROM expanded WHERE tag <> '' GROUP BY tag
+            UNION ALL SELECT '', SUM(n) FROM tag_sets
+        ), requested AS (SELECT DISTINCT value AS name FROM json_each(?1))
+        SELECT name, COALESCE(n,0) FROM requested LEFT JOIN totals ON trim(name)=tag
+    "#,
+    )?;
+    let counts = stmt.query_map([serde_json::to_string(categories)?], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(counts.collect::<rusqlite::Result<_>>()?)
+}
+
+#[tauri::command]
+pub async fn get_schematic_category_counts(
+    db: State<'_, DatabaseState>,
+    categories: Vec<String>,
+) -> Result<HashMap<String, i64>, String> {
+    let pool = db.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = pool.get().map_err(|error| error.to_string())?;
+        category_counts(&conn, &categories).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod category_count_tests {
+    use super::*;
+
+    #[test]
+    fn batch_delete_rejects_stale_selections_and_rolls_back_counter_failures() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE schematics (id INTEGER PRIMARY KEY, is_deleted INTEGER, updated_at TEXT);
+            INSERT INTO schematics VALUES (42,0,NULL),(100,0,NULL),(124,0,NULL),(190,1,NULL);
+            CREATE TABLE user_data (id INTEGER PRIMARY KEY, schematics INTEGER);
+            INSERT INTO user_data VALUES (1,3);",
+        )
+        .unwrap();
+        let remaining = |db: &rusqlite::Connection| {
+            db.query_row(
+                "SELECT COUNT(*) FROM schematics WHERE is_deleted=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert!(soft_delete_selection(&mut db, &[]).is_err());
+        assert!(soft_delete_selection(&mut db, &[100, 190]).is_err());
+        assert!(soft_delete_selection(&mut db, &[42, 999]).is_err());
+        assert_eq!(remaining(&db), 3);
+        assert_eq!(soft_delete_selection(&mut db, &[42, 42, 124]).unwrap(), 2);
+        assert_eq!(remaining(&db), 1);
+        assert_eq!(
+            db.query_row("SELECT schematics FROM user_data", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute("DELETE FROM user_data", []).unwrap();
+        assert!(soft_delete_selection(&mut db, &[100]).is_err());
+        assert_eq!(remaining(&db), 1);
+    }
+
+    #[test]
+    fn badges_match_library_filters_for_existing_tag_strings() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schematics (schematic_tags TEXT, is_deleted INTEGER);
+             INSERT INTO schematics VALUES ('Wood, 家具',0), ('Wood, 家具',0),
+               ('redwood',0), ('家_具',0), ('100%',0), (NULL,0), ('wood',1),
+               ('wood,wood',0), ('1001',0), ('家木具',0), ('山谷/北,红石',0), ('山谷/北桥',0);",
+        )
+        .unwrap();
+        let categories = [
+            "wood",
+            "家具",
+            "家_具",
+            "100%",
+            "",
+            "缺失",
+            "wood",
+            "山谷/北",
+        ]
+        .map(String::from);
+        let counts = category_counts(&conn, &categories).unwrap();
+        assert_eq!(
+            (
+                counts["wood"],
+                counts["家具"],
+                counts["家_具"],
+                counts["100%"],
+                counts["山谷/北"],
+                counts[""]
+            ),
+            (1, 2, 1, 1, 1, 11)
+        );
+        for category in categories {
+            let expected: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM schematics WHERE is_deleted = FALSE AND {CATEGORY_FILTER}"),
+                    ["", category.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(counts[&category], expected, "{category}");
+        }
+    }
 }
 
 /// Distinct game versions actually present in the library, newest first.

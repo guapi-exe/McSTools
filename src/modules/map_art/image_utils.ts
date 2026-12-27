@@ -1,5 +1,6 @@
 import {SubData} from "./map_art_data.ts";
-import {getBlockImg, toast} from "../others.ts";
+import {toast} from "../others.ts";
+import {getBlockImg} from '../block_textures'
 import {invoke} from "@tauri-apps/api/core";
 import {BlockStatePos} from "./schematic_data.ts";
 

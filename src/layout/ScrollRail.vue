@@ -9,14 +9,16 @@
     <div
         class="scroll-rail__thumb"
         :class="{ 'scroll-rail__thumb--active': dragging }"
-        :style="{ height: thumbHeightPct + '%', transform: `translateY(${thumbOffsetPx}px)` }"
+        :style="{ height: thumbHeightPx + 'px', transform: `translateY(${thumbOffsetPx}px)` }"
         @pointerdown.stop="onThumbPointerDown"
+        @pointermove="onThumbPointerMove"
+        @lostpointercapture="endDrag"
     ></div>
   </div>
 </template>
 
 <script setup lang="ts">
-import {computed, onMounted, onUnmounted, ref} from "vue";
+import {computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref} from "vue";
 
 // Overlay scroll indicator for pages whose native scrollbars are hidden.
 // Mirrors (and drives) the scroll position of `target` — the app shell page
@@ -39,27 +41,23 @@ const trackEl = ref<HTMLElement | null>(null);
 const active = ref(false);
 const near = ref(false);
 const dragging = ref(false);
-const thumbHeightPct = ref(20);
+const thumbHeightPx = ref(0);
 const thumbOffsetPx = ref(0);
-let thumbTravel = 1;
 
-const isVisible = computed(() => active.value || near.value || dragging.value);
-
-const getTarget = (): HTMLElement | null =>
-    document.querySelector(props.target) as HTMLElement | null;
+const hasOverflow = ref(false);
+const isVisible = computed(() => hasOverflow.value && (active.value || near.value || dragging.value));
+let targetEl: HTMLElement | null = null;
 
 const update = () => {
-  const el = getTarget();
+  const el = targetEl;
   const track = trackEl.value;
   if (!el || !track) return;
-  lastTop = el.scrollTop;
   const scrollable = el.scrollHeight - el.clientHeight;
-  if (scrollable <= 4) return;
-  thumbHeightPct.value = Math.max(5, (el.clientHeight / el.scrollHeight) * 100);
+  hasOverflow.value = el.clientHeight > 0 && scrollable > 4;
+  if (!hasOverflow.value) return;
   const trackHeight = track.clientHeight;
-  const thumbPx = (thumbHeightPct.value / 100) * trackHeight;
-  thumbTravel = Math.max(1, trackHeight - thumbPx);
-  thumbOffsetPx.value = (el.scrollTop / scrollable) * thumbTravel;
+  thumbHeightPx.value = Math.min(trackHeight, Math.max(32, trackHeight * Math.max(.05, el.clientHeight / el.scrollHeight)));
+  thumbOffsetPx.value = Math.max(0, Math.min(1, el.scrollTop / scrollable)) * (trackHeight - thumbHeightPx.value);
 };
 
 let fadeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -73,54 +71,46 @@ const bumpActivity = () => {
 };
 
 const setScrollFromThumbTop = (topPx: number) => {
-  const el = getTarget();
+  const el = targetEl;
   const track = trackEl.value;
   if (!el || !track) return;
   const scrollable = el.scrollHeight - el.clientHeight;
-  const thumbPx = (thumbHeightPct.value / 100) * track.clientHeight;
-  const top = Math.max(0, Math.min(track.clientHeight - thumbPx, topPx));
+  const travel = track.clientHeight - thumbHeightPx.value;
+  const top = Math.max(0, Math.min(travel, topPx));
   thumbOffsetPx.value = top;
-  el.scrollTop = (top / Math.max(1, track.clientHeight - thumbPx)) * scrollable;
+  el.scrollTop = (top / Math.max(1, travel)) * scrollable;
 };
 
-const onThumbPointerDown = (e: PointerEvent) => {
+let dragPointer: number | null = null;
+let dragOrigin = 0;
+const onThumbPointerDown = (event: PointerEvent) => {
   const track = trackEl.value;
-  if (!track) return;
-  const trackRect = track.getBoundingClientRect();
-  const thumbRect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-  const grabOffset = e.clientY - thumbRect.top;
+  if (!track || !hasOverflow.value) return;
+  const thumb = event.currentTarget as HTMLElement;
+  dragOrigin = track.getBoundingClientRect().top + event.clientY - thumb.getBoundingClientRect().top;
+  dragPointer = event.pointerId;
   dragging.value = true;
-  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-
-  const onMove = (ev: PointerEvent) => {
-    setScrollFromThumbTop(ev.clientY - trackRect.top - grabOffset);
-  };
-  const onUp = () => {
-    dragging.value = false;
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onUp);
-  };
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onUp);
+  thumb.setPointerCapture(event.pointerId);
 };
+const onThumbPointerMove = (event: PointerEvent) => {
+  if (event.pointerId === dragPointer) setScrollFromThumbTop(event.clientY - dragOrigin);
+};
+function endDrag() {
+  dragPointer = null;
+  dragging.value = false;
+}
 
 const onTrackPointerDown = (e: PointerEvent) => {
   const track = trackEl.value;
   if (!track || e.target !== trackEl.value) return;
   const rect = track.getBoundingClientRect();
-  const thumbPx = (thumbHeightPct.value / 100) * rect.height;
-  setScrollFromThumbTop(e.clientY - rect.top - thumbPx / 2);
+  setScrollFromThumbTop(e.clientY - rect.top - thumbHeightPx.value / 2);
 };
 
-// Only react to scroll events that actually moved our target — inner scrollers
-// elsewhere on the page should not pop this rail in.
-let lastTop = -1;
-
-let bodyObserver: ResizeObserver | null = null;
-
-// Coalesce bursts (scroll streams, route-change reflows) into at most one
-// DOM-measuring update per frame.
+let cachedRect: DOMRect | null = null;
 let updateFrame: number | null = null;
+let sizes: ResizeObserver | undefined;
+let children: MutationObserver | undefined;
 const scheduleUpdate = () => {
   if (updateFrame !== null) return;
   updateFrame = requestAnimationFrame(() => {
@@ -128,64 +118,62 @@ const scheduleUpdate = () => {
     update();
   });
 };
-
-const onAnyScroll = () => {
-  const el = getTarget();
-  if (!el || el.scrollTop === lastTop) return;
-  scheduleUpdate();
+const onScroll = () => {
   bumpActivity();
-};
-
-// Proximity reveal so the rail can be grabbed without scrolling first.
-let cachedRect: DOMRect | null = null;
-let moveFrame: number | null = null;
-const refreshRect = () => {
-  cachedRect = trackEl.value ? trackEl.value.getBoundingClientRect() : null;
-};
-const onPointerMove = (e: MouseEvent) => {
-  if (moveFrame !== null) return;
-  moveFrame = requestAnimationFrame(() => {
-    moveFrame = null;
-    if (!cachedRect) refreshRect();
-    if (!cachedRect) {
-      near.value = false;
-      return;
-    }
-    near.value = e.clientX >= cachedRect.left - 16 && e.clientX <= cachedRect.right + 16
-        && e.clientY >= cachedRect.top - 16 && e.clientY <= cachedRect.bottom + 16;
-  });
-};
-
-const onResize = () => {
-  refreshRect();
   scheduleUpdate();
 };
+const onPointerMove = (event: PointerEvent) => {
+  if (!cachedRect || event.pointerType === 'touch') return;
+  const inside = event.clientX >= cachedRect.left - 16 && event.clientX <= cachedRect.right + 16
+      && event.clientY >= cachedRect.top - 16 && event.clientY <= cachedRect.bottom + 16;
+  if (inside !== near.value) {
+    near.value = inside;
+    if (inside) scheduleUpdate();
+  }
+};
 
-onMounted(() => {
-  document.addEventListener('scroll', onAnyScroll, {capture: true, passive: true});
+function observeContent() {
+  sizes?.disconnect();
+  if (!sizes || !trackEl.value || !targetEl) return;
+  sizes.observe(trackEl.value);
+  sizes.observe(targetEl);
+  for (const child of targetEl.children) sizes.observe(child);
+}
+
+function connect() {
+  if (targetEl || !trackEl.value) return;
+  targetEl = document.querySelector<HTMLElement>(props.target);
+  if (!targetEl) return;
+  cachedRect = trackEl.value.getBoundingClientRect();
+  targetEl.addEventListener('scroll', onScroll, {passive: true});
   window.addEventListener('pointermove', onPointerMove, {passive: true});
-  window.addEventListener('resize', onResize);
-  // Content appearing/disappearing (route switches, loaded lists) changes the
-  // scrollable area and the rail position without a scroll event.
-  bodyObserver = new ResizeObserver(() => {
-    refreshRect();
+  sizes = new ResizeObserver(() => {
+    cachedRect = trackEl.value?.getBoundingClientRect() ?? null;
     scheduleUpdate();
   });
-  bodyObserver.observe(document.body);
-  refreshRect();
-  update();
-});
+  observeContent();
+  children = new MutationObserver(observeContent);
+  children.observe(targetEl, {childList: true});
+  scheduleUpdate();
+}
 
-onUnmounted(() => {
-  document.removeEventListener('scroll', onAnyScroll, {capture: true});
+function disconnect() {
+  targetEl?.removeEventListener('scroll', onScroll);
   window.removeEventListener('pointermove', onPointerMove);
-  window.removeEventListener('resize', onResize);
-  bodyObserver?.disconnect();
-  bodyObserver = null;
+  children?.disconnect();
+  sizes?.disconnect();
   if (fadeTimer !== null) clearTimeout(fadeTimer);
-  if (moveFrame !== null) cancelAnimationFrame(moveFrame);
   if (updateFrame !== null) cancelAnimationFrame(updateFrame);
-});
+  updateFrame = fadeTimer = null;
+  targetEl = cachedRect = null;
+  active.value = near.value = hasOverflow.value = false;
+  endDrag();
+}
+
+onMounted(connect);
+onActivated(connect);
+onDeactivated(disconnect);
+onBeforeUnmount(disconnect);
 </script>
 
 <style scoped>
@@ -205,11 +193,11 @@ onUnmounted(() => {
 .scroll-rail--visible {
   opacity: 1;
   pointer-events: auto;
+  touch-action: none;
 }
 
 .scroll-rail__thumb {
   width: 4px;
-  min-height: 32px;
   border-radius: 999px;
   background: rgba(var(--v-theme-on-surface), 0.28);
   transition:

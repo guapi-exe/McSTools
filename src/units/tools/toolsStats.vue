@@ -1,427 +1,204 @@
 <script setup lang="ts">
-import { computed, ref, watch, nextTick, onBeforeUnmount, onMounted, onActivated, onDeactivated } from "vue";
+import { computed, ref, watch, nextTick, onBeforeUnmount, onActivated, onDeactivated } from 'vue'
 import type { RequirementStatistics } from "../../modules/requirements.ts";
-import type {ECharts} from 'echarts';
-import { useI18n } from 'vue-i18n';
-const { t: $t, locale } = useI18n();
+import type {ECharts} from 'echarts/core'
+import {useTheme} from 'vuetify'
+import {useI18n} from 'vue-i18n'
 import {materialName} from '../../modules/materials/block_names'
-import {exportRequirementsStatsToCsv} from "../../modules/exportRequirements.ts";
-import {schematicData, activeTools} from "../../modules/tools_data.ts";
-import {getIconUrl} from "../../modules/others.ts";
+import {exportRequirementsStatsToCsv} from '../../modules/exportRequirements'
+import {schematicData, activeTools} from '../../modules/tools_data'
+import {getIconUrl} from '../../modules/block_icons'
 
-const props = defineProps<{
-  data: RequirementStatistics | undefined;
-}>();
+const {t, locale} = useI18n()
+const theme = useTheme()
+const props = defineProps<{data: RequirementStatistics | undefined}>()
+const viewMode = ref<'list' | 'chart'>('list')
+const search = ref('')
+const sortedItems = computed(() => (props.data?.items ?? [])
+  .map(item => ({...item, zh_cn: materialName(item.id, locale.value)}))
+  .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)))
+const filtered = computed(() => {
+  const term = search.value?.toLowerCase().trim()
+  return !term ? sortedItems.value : sortedItems.value.filter(item =>
+    item.id.toLowerCase().includes(term) || item.zh_cn.toLowerCase().includes(term))
+})
+const total = computed(() => filtered.value.reduce((sum, item) => sum + item.count, 0))
+const share = (percent: number) => percent < .05 ? '<0.1%' : `${percent.toFixed(1)}%`
+const list = ref<{scrollToIndex: (index: number) => void}>()
+watch(filtered, () => list.value?.scrollToIndex(0), {flush: 'post'})
+const exportRequirement = () => exportRequirementsStatsToCsv(schematicData.value?.name ?? 'blueprint',
+  sortedItems.value, undefined, locale.value)
 
-const viewMode = ref<'list' | 'chart'>('list');
-let chartInstance: ECharts | null = null;
-let chartInstance2: ECharts | null = null;
-let chartGeneration = 0;
-const chartError = ref('');
-const active = ref(true);
-const chartVisible = computed(() => active.value && activeTools.value === 'stats' && viewMode.value === 'chart');
+const breakdown = ref<HTMLDivElement>()
+const histogram = ref<HTMLDivElement>()
+let pie: ECharts | null = null
+let bar: ECharts | null = null
+let generation = 0
+const error = ref('')
+const loading = ref(false)
+const active = ref(true)
+const chartVisible = computed(() => active.value && activeTools.value === 'stats' && viewMode.value === 'chart')
+let observer: ResizeObserver | undefined
 function disposeCharts() {
-  ++chartGeneration;
-  chartInstance?.dispose(); chartInstance2?.dispose();
-  chartInstance = null; chartInstance2 = null;
+  ++generation
+  observer?.disconnect()
+  pie?.dispose(); bar?.dispose()
+  pie = bar = null
+  loading.value = false
 }
-
-const sortedItems = computed(() => {
-  return (props.data?.items ?? []).map(item => ({...item, zh_cn: materialName(item.id, locale.value)}))
-    .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id));
-});
-
-// Incremental rendering: large blueprints can list hundreds of materials, and
-// mounting them all at once freezes the first stats open. Start with a small
-// chunk and extend as the user scrolls towards the sentinel.
-const LIST_CHUNK = 50;
-const LIST_CHUNK_STEP = 100;
-const visibleCount = ref(LIST_CHUNK);
-const visibleItems = computed(() => sortedItems.value.slice(0, visibleCount.value));
-const remainingCount = computed(() => Math.max(0, sortedItems.value.length - visibleItems.value.length));
-
-watch(sortedItems, () => {
-  visibleCount.value = LIST_CHUNK;
-});
-
-const listSentinel = ref<HTMLElement | null>(null);
-let sentinelObserver: IntersectionObserver | null = null;
-
-const loadMore = () => {
-  if (remainingCount.value > 0) {
-    visibleCount.value = Math.min(sortedItems.value.length, visibleCount.value + LIST_CHUNK_STEP);
-  }
-};
-
-onMounted(() => {
-  sentinelObserver = new IntersectionObserver((entries) => {
-    if (entries.some(entry => entry.isIntersecting)) loadMore();
-  });
-  if (listSentinel.value) sentinelObserver.observe(listSentinel.value);
-});
-watch(listSentinel, (next, previous) => {
-  if (previous) sentinelObserver?.unobserve(previous);
-  if (next && active.value && activeTools.value === 'stats') sentinelObserver?.observe(next);
-});
-watch([active, activeTools], () => {
-  sentinelObserver?.disconnect();
-  if (listSentinel.value && active.value && activeTools.value === 'stats') sentinelObserver?.observe(listSentinel.value);
-});
-
-const initOrUpdateChart = async () => {
-  const generation = ++chartGeneration;
-  chartError.value = '';
-  // The default material list does not need the large chart library.
-  let echarts: typeof import('echarts');
-  try { echarts = await import('echarts'); }
-  catch (error) { if (generation === chartGeneration) chartError.value = String(error); return; }
-  await nextTick();
-  if (generation !== chartGeneration || !chartVisible.value) return;
-  const chartDom = document.getElementById('chart-container');
-  const chartDom2 = document.getElementById('chart-container2');
-  if (chartDom) {
-    if (chartInstance) {
-      chartInstance.dispose();
-      chartInstance = null;
+onActivated(() => { active.value = true })
+onDeactivated(() => { active.value = false; disposeCharts() })
+onBeforeUnmount(disposeCharts)
+// Watch panel width, not only the OS window: expanding the rail also changes it.
+async function drawCharts() {
+  disposeCharts()
+  error.value = ''
+  if (!chartVisible.value || !filtered.value.length) return
+  const request = generation
+  loading.value = true
+  try {
+    const {init} = await import('../../modules/materials/charts')
+    await nextTick()
+    if (request !== generation || !breakdown.value || !histogram.value) return
+    const colors = theme.current.value.colors
+    const ink = colors['on-surface']
+    const primary = getComputedStyle(breakdown.value).getPropertyValue('--ui-accent').trim()
+    const dark = theme.current.value.dark
+    const animation = !window.matchMedia('(prefers-reduced-motion: reduce)').matches && filtered.value.length < 150
+    const common = { animation, animationDuration: 220, textStyle: {color: ink} }
+    const items = filtered.value.map(item => ({name: item.zh_cn, value: item.count, percentage: item.percentage}))
+    // Small slices become unreadable quickly. Keep their aggregate in view so
+    // filtering never changes what a slice's proportion of the blueprint means.
+    const slices = items.slice(0, 8)
+    const original = props.data?.total ?? 0
+    const rest = original - slices.reduce((sum, item) => sum + item.value, 0)
+    if (rest > 0) slices.push({name: t('desktop.materialRest'), value: rest, percentage: rest / original * 100})
+    const tooltip = {
+      renderMode: 'richText', trigger: 'item', confine: true,
+      formatter: ({data}: {data: typeof items[number]}) =>
+        `${data.name}\n${t('toolsStats.count')}: ${data.value.toLocaleString()} (${share(data.percentage)})`,
     }
-
-    chartInstance = echarts.init(chartDom);
-
-    const option = {
-      tooltip: {
-        renderMode: 'richText',
-        trigger: 'item',
-    formatter: ({ data }: any) =>
-      `${data.name}\n${$t('toolsStats.count')}: ${data.value} (${data.percentage}%)`
-      },
-      legend: {
-        type: 'scroll',
-        orient: 'vertical',
-        right: 0,
-        top: 'middle',
-
-        formatter: (name: string) => {
-          const item = sortedItems.value.find(i => i.zh_cn === name);
-          return `${ name.indexOf(":") == -1? name : name.split(":")[1] }  ${item?.count}`;
-        }
-      },
-      series: [{
-        type: 'pie',
-        radius: ['35%', '80%'],
-        center: ['20%', '45%'],
-        itemStyle: {
-          borderRadius: 5,
-          borderColor: '#fff',
-          borderWidth: 2
-        },
-        label: {
-          show: false,
-          position: 'center'
-        },
-        data: sortedItems.value.map(item => ({
-          name: item.zh_cn,
-          value: item.count,
-          percentage: item.percentage.toFixed(1)
-        }))
-      }]
-    };
-
-    chartInstance.setOption(option);
+    pie = init(breakdown.value)
+    pie.setOption({
+      ...common, tooltip,
+      color: [primary, '#4287af', '#cf9860', '#8c80b3', '#55aa99', '#d37e82', '#64829a', '#a7b868', dark ? '#586360' : '#ced7d2'],
+      legend: {type: 'scroll', orient: 'vertical', right: '2%', top: 'middle', selectedMode: false,
+        width: '44%', itemWidth: 12, itemHeight: 12, itemGap: 14,
+        textStyle: {color: ink, width: 126, overflow: 'truncate'}},
+      series: [{type: 'pie', radius: ['29%', '48%'], center: ['28%', '50%'],
+        itemStyle: {borderRadius: 4, borderColor: colors.surface, borderWidth: 2},
+        label: {show: false}, data: slices}],
+    })
+    bar = init(histogram.value)
+    bar.setOption({
+      ...common, tooltip, color: [primary],
+      grid: {top: 24, right: 12, bottom: 8, left: 8, containLabel: true},
+      dataZoom: [{type: 'inside', startValue: 0, endValue: Math.min(11, items.length - 1), zoomOnMouseWheel: 'ctrl'}],
+      xAxis: {type: 'category', data: items.map(item => item.name), axisTick: {show: false},
+        axisLabel: {color: ink, rotate: 30, width: 96, overflow: 'truncate'}},
+      yAxis: {type: 'value', minInterval: 1, axisLabel: {color: ink}, splitLine: {lineStyle: {color: ink, opacity: .10}}},
+      series: [{type: 'bar', data: items, barMaxWidth: 38, itemStyle: {borderRadius: [5,5,0,0]}}],
+    })
+    observer = new ResizeObserver(() => {
+      if (request === generation) { pie?.resize(); bar?.resize() }
+    })
+    observer.observe(breakdown.value)
+    observer.observe(histogram.value)
+  } catch (reason) {
+    if (request === generation) { disposeCharts(); error.value = String(reason) }
+  } finally {
+    if (request === generation) loading.value = false
   }
-  if (chartDom2) {
-    if (chartInstance2) {
-      chartInstance2.dispose();
-      chartInstance2 = null;
-    }
-    chartInstance2 = echarts.init(chartDom2);
-
-    const option = {
-      tooltip: {
-        renderMode: 'richText',
-        trigger: 'item',
-    formatter: ({ data }: any) =>
-      `${data.name}\n${$t('toolsStats.count')}: ${data.value} (${data.percentage}%)`
-      },
-      dataset: [
-        {
-          dimensions: ['name', 'value', 'percentage'],
-          source: sortedItems.value.map(item => ({
-            name: item.zh_cn,
-            value: item.count,
-            percentage: item.percentage.toFixed(1)
-          }))
-        },
-        {
-          transform: {
-            type: 'sort',
-            config: { dimension: 'value', order: 'desc' }
-          }
-        }
-      ],
-      dataZoom: [
-        {
-          type: 'inside'
-        }
-      ],
-      xAxis: {
-        type: 'category',
-        axisLabel: { interval: 0, rotate: 30 }
-      },
-      yAxis: {
-
-      },
-      series: {
-        type: 'bar',
-        encode: { x: 'name', y: 'value' },
-        datasetIndex: 1
-      }
-    };
-
-    chartInstance2.setOption(option);
-  }
-};
-
-// One named handler for both charts — attached once, removed on unmount.
-const handleWindowResize = () => {
-  chartInstance?.resize();
-  chartInstance2?.resize();
-};
-
-onMounted(() => {
-  window.addEventListener('resize', handleWindowResize);
-});
-
-const exportRequirement = async() => {
-  exportRequirementsStatsToCsv(schematicData.value?.name ?? 'blueprint', sortedItems.value, undefined, locale.value)
 }
-watch([chartVisible, sortedItems], () => {
-  if (chartVisible.value && sortedItems.value.length) void initOrUpdateChart();
-  else disposeCharts();
-});
-onActivated(() => { active.value = true; });
-onDeactivated(() => { active.value = false; disposeCharts(); });
-
-onBeforeUnmount(() => {
-  window.removeEventListener('resize', handleWindowResize);
-  disposeCharts();
-  sentinelObserver?.disconnect();
-  sentinelObserver = null;
-});
-
+watch([chartVisible, filtered, theme.current], drawCharts, {flush: 'post'})
 </script>
 
 <template>
-  <div class="d-flex align-center px-4 pt-2">
-    <div class="text-caption text-medium-emphasis mr-auto">
-  {{$t('toolsStats.total')}} {{ data?.total || 0 }} {{$t('toolsStats.material')}}
+  <section class="materials-view">
+    <div class="materials-toolbar">
+      <v-text-field v-model="search" :placeholder="t('toolsThreeD.searchMaterials')" :aria-label="t('toolsThreeD.searchMaterials')"
+        prepend-inner-icon="mdi-magnify" variant="outlined" density="compact" hide-details clearable />
+      <span class="materials-total" aria-live="polite">{{ t('desktop.materialTotal', {types:filtered.length, blocks:total.toLocaleString()}) }}</span>
+      <v-btn-toggle v-model="viewMode" mandatory density="compact" variant="text" class="view-toggle" color="primary">
+        <v-btn value="list" prepend-icon="mdi-format-list-bulleted">{{ t('toolsStats.list') }}</v-btn>
+        <v-btn value="chart" prepend-icon="mdi-chart-pie-outline">{{ t('toolsStats.chart') }}</v-btn>
+      </v-btn-toggle>
+      <v-btn prepend-icon="mdi-file-delimited-outline" variant="tonal" color="primary" :disabled="!sortedItems.length" @click="exportRequirement">
+        {{ t('desktop.materialCsv') }}
+      </v-btn>
     </div>
-    <v-btn-toggle
-        mandatory
-        density="compact"
-        class="view-toggle"
-    >
-      <v-btn size="small" @click="exportRequirement">
-        <v-icon start><svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16"><path fill="none" stroke="#000000" stroke-linejoin="round" d="M7 7.5H5a.5.5 0 0 0-.5.5v3a.5.5 0 0 0 .5.5h2m3.5-4h-2A.5.5 0 0 0 8 8v1a.5.5 0 0 0 .5.5h1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-2m4-4.5c0 .5 1 4.5 1 4.5h1s1-4 1-4.5M11 13.5v1H2v-13h6m0 0v3h3m-3-3h.5L11 4v.5m0 0V6"/></svg></v-icon>
-  {{$t('toolsStats.exportCsv')}}
-      </v-btn>
-    </v-btn-toggle>
-    <v-btn-toggle
-        v-model="viewMode"
-        mandatory
-        density="compact"
-        class="view-toggle"
-    >
-
-      <v-btn value="list" size="small">
-        <v-icon icon="mdi-format-list-bulleted" start></v-icon>
-  {{$t('toolsStats.list')}}
-      </v-btn>
-
-      <v-btn value="chart" size="small">
-        <v-icon icon="mdi-chart-pie" start></v-icon>
-  {{$t('toolsStats.chart')}}
-      </v-btn>
-    </v-btn-toggle>
-  </div>
-  <div v-if="viewMode === 'list'" class="scroll-container">
-
-    <v-table
-        density="compact"
-        hover
-        class="material-table"
-    >
-      <thead class="table-header">
-      <tr>
-        <th class="text-left">{{$t('toolsStats.materialName')}}</th>
-        <th class="text-center">ID</th>
-        <th class="text-right">
-          <div class="d-flex align-center justify-end">
-            <v-icon icon="mdi-sort-numeric-descending" size="small" class="mr-1"></v-icon>
-            {{$t('toolsStats.count')}}
+    <p v-if="!filtered.length" class="py-12 text-center text-medium-emphasis" role="status">
+      <v-icon icon="mdi-package-variant" class="mr-1"/>
+      {{ t(sortedItems.length ? 'toolsThreeD.noMaterials' : 'toolsStats.noMaterialData') }}
+    </p>
+    <div v-else-if="viewMode === 'list'" class="materials-table" role="table" :aria-rowcount="filtered.length + 1">
+      <div class="material-line material-header" role="row">
+        <span role="columnheader">{{ t('toolsStats.materialName') }}</span>
+        <span role="columnheader" aria-sort="descending">{{ t('toolsStats.count') }}</span>
+        <span role="columnheader">{{ t('desktop.materialStacks') }}</span>
+        <span role="columnheader">{{ t('toolsStats.percentage') }}</span>
+      </div>
+      <v-virtual-scroll ref="list" :items="filtered" :item-height="56" item-key="id" class="material-rows" role="rowgroup">
+        <template #default="{item, index}">
+          <div class="material-line material-row" role="row" :aria-rowindex="index + 2">
+            <div class="material-label" role="cell">
+              <img :src="getIconUrl(item.id)" width="32" height="32" alt="" decoding="async" />
+              <div :title="item.id">
+                <div class="text-truncate">{{ item.zh_cn }}</div>
+                <div v-if="item.id !== item.zh_cn" class="material-id text-truncate">{{ item.id }}</div>
+              </div>
+            </div>
+            <strong role="cell">{{ item.count.toLocaleString() }}</strong>
+            <span role="cell">{{ Math.floor(item.count / 64) }} + {{ item.count % 64 }}</span>
+            <div class="material-proportion" role="cell">
+              <v-progress-linear :model-value="item.percentage" height="6" color="primary" rounded aria-hidden="true" />
+              <span>{{ share(item.percentage) }}</span>
+            </div>
           </div>
-        </th>
-        <th class="text-right">{{$t('toolsStats.percentage')}}</th>
-      </tr>
-      </thead>
-
-      <tbody>
-      <tr
-          v-for="(item) in visibleItems"
-          :key="item.id"
-          class="table-row"
-      >
-        <td class="text-left font-weight-medium">
-          <v-avatar size="32" rounded="0" class="mr-2">
-            <img
-                :src="getIconUrl(item.id)"
-                :alt="item.zh_cn"
-            >
-          </v-avatar>
-          {{ item.zh_cn }}
-        </td>
-
-        <td class="text-center text-caption text-medium-emphasis">
-          <v-tooltip location="top">
-            <template v-slot:activator="{ props: tooltipProps }">
-              <span v-bind="tooltipProps">{{ item.id }}</span>
-            </template>
-            <span>{{ item.id }}</span>
-          </v-tooltip>
-        </td>
-
-        <td class="text-right">
-          <v-chip
-              variant="outlined"
-              color="indigo-darken-2"
-              size="small"
-          >
-            {{ item.count }}
-          </v-chip>
-          <v-chip
-              variant="outlined"
-              color="indigo-darken-2"
-              size="small"
-          >
-            <v-icon start icon="mdi-cube"></v-icon>
-            {{ `${Math.floor(item.count / 64)} / ${item.count % 64}` }}
-          </v-chip>
-        </td>
-
-        <td class="text-right" style="width: 35%">
-          <div class="d-flex align-center justify-end">
-            <span class="text-caption mr-2">{{ item.percentage.toFixed(1) }}%</span>
-            <v-progress-linear
-                :model-value="item.percentage"
-                height="16"
-                color="green-accent-4"
-                rounded
-                :max="100"
-            >
-              <template v-slot:default="{ value }">
-                  <span
-                      v-if="value > 15"
-                      class="text-caption text-white"
-                  >
-                    {{ Math.ceil(value) }}%
-                  </span>
-              </template>
-            </v-progress-linear>
-          </div>
-        </td>
-      </tr>
-
-      <tr v-if="!sortedItems.length">
-        <td colspan="4" class="text-center py-8 text-medium-emphasis">
-          <v-icon icon="mdi-package-variant-remove"></v-icon>
-          {{$t('toolsStats.noMaterialData')}}
-        </td>
-      </tr>
-      </tbody>
-    </v-table>
-
-    <div v-if="remainingCount > 0" ref="listSentinel" class="load-more-sentinel">
-      <v-progress-circular indeterminate size="18" width="2" class="mr-2" />
-      <span class="text-caption text-medium-emphasis">
-        {{ $t('toolsStats.moreRemaining', { count: remainingCount }) }}
-      </span>
+        </template>
+      </v-virtual-scroll>
     </div>
-  </div>
-  <div v-else class="chart-container pa-4">
-    <v-alert v-if="chartError" type="error" variant="tonal">{{ chartError }}</v-alert>
-    <div
-        v-if="sortedItems.length"
-        id="chart-container"
-        style="height: 450px; width: 100%"
-    ></div>
-
-    <div
-        v-if="sortedItems.length"
-        id="chart-container2"
-        style="height: 450px; width: 100%"
-    ></div>
-
-    <v-alert
-        v-else
-        type="info"
-        variant="tonal"
-        class="ma-4"
-    >
-      <template v-slot:prepend>
-        <v-icon icon="mdi-information-outline"></v-icon>
-      </template>
-  {{$t('toolsStats.noChartData')}}
-    </v-alert>
-  </div>
-
+    <div v-else class="materials-charts" :aria-busy="loading">
+      <v-progress-linear v-if="loading" class="chart-progress" indeterminate color="primary"/>
+      <v-alert v-if="error" type="error" variant="tonal">{{ error }}</v-alert>
+      <div v-show="!error" ref="breakdown" class="material-chart"/>
+      <div v-show="!error" ref="histogram" class="material-chart"/>
+    </div>
+  </section>
 </template>
 
 <style scoped>
-.material-table {
-  max-height: 100%;
-  overflow: auto;
+.materials-view { padding: 16px var(--ui-gap) var(--ui-gap); height: 100%; display: flex; flex-direction: column; font-variant-numeric: tabular-nums; }
+.materials-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+.materials-toolbar .v-text-field { flex: 1 1 185px; max-width: 360px; }
+.materials-total { color: var(--ui-muted); font-size: .925rem; margin-right: auto; }
+.view-toggle { background: var(--ui-soft); border-radius: 8px; }
+.view-toggle .v-btn { font-size: .9rem; }
+.view-toggle .v-btn--active { color: var(--ui-accent) !important; }
+.materials-table { display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--ui-line); border-radius: 10px; overflow: hidden; }
+.material-header, .material-rows { overflow-y: auto; scrollbar-gutter: stable; }
+.material-header { flex: none; }
+.material-rows { flex: 0 1 auto; min-height: 0; overscroll-behavior: contain; }
+.material-line {
+  display: grid; grid-template-columns: minmax(0, 1fr) 16% 18% 25%;
+  align-items: center; padding: 0 16px; text-align: right; font-size: .925rem;
 }
-
-.table-header {
-  background: rgba(var(--v-theme-surface), var(--surface-alpha, 1)) !important;
+.material-line > :first-child { text-align: left; }
+.material-header { background: var(--ui-soft); height: 40px; color: var(--ui-muted); font-weight: 550; }
+.material-row { height: 56px; border-top: 1px solid var(--ui-line); user-select: text; }
+.material-row:hover { background: var(--ui-tint); }
+.material-label { display: flex; gap: 12px; align-items: center; font-weight: 550; }
+.material-label img { image-rendering: pixelated; }
+.material-label > div { min-width: 0; }
+.material-id { font-size: .8rem; font-weight: 400; color: var(--ui-muted); }
+.material-proportion { display: grid; grid-template-columns: 1fr 64px; align-items: center; padding-left: 18px; }
+.materials-charts { position: relative; display: grid; gap: var(--ui-gap); grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr)); }
+.materials-charts { flex: 1; }
+.material-chart { min-height: 320px; max-height: 620px; border-radius: 10px; border: 1px solid var(--ui-line); overflow: hidden; min-width: 0; }
+.chart-progress { position: absolute; inset: 0 0 auto; }
+@media (max-width: 760px) {
+  .material-line { grid-template-columns: minmax(0, 1fr) 20% 22% 17%; padding-inline: 8px; font-size: .85rem; }
+  .material-proportion { display: block; padding-left: 0; }
+  .material-proportion .v-progress-linear { display: none; }
 }
-
-.table-header th {
-  font-weight: 600;
-  font-size: 0.875rem;
-}
-
-.table-row:hover {
-  background: rgba(var(--v-theme-surface), var(--surface-alpha, 1)) !important;
-}
-.scroll-container {
-  overflow-y: auto;
-}
-
-.load-more-sentinel {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 56px;
-}
-
-.view-toggle {
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 4px;
-}
-
-.view-toggle .v-btn {
-  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
-}
-
-.view-toggle .v-btn--active {
-  background-color: rgb(var(--v-theme-primary));
-  color: rgb(var(--v-theme-on-primary)) !important;
-}
-
-.chart-container {
-  position: relative;
-  height: 1000px;
-}
-
 </style>

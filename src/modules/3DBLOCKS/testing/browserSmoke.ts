@@ -10,6 +10,8 @@ import {
 } from 'deepslate';
 import { BlockWorld } from '../core/BlockWorld';
 import { ThreeDBlocksRenderer } from '../renderer/ThreeDBlocksRenderer';
+import { ChunkMeshBuilder } from '../renderer/ChunkMeshBuilder';
+import { fluidKindForBlockState, sampleFluidHeights } from '../renderer/FluidSurface';
 import type { RendererStats, ThreeDBlocksResources, Vec3 } from '../types';
 
 export interface ThreeDBlocksSmokeResult {
@@ -24,11 +26,11 @@ export interface ThreeDBlocksSmokeResult {
   durationMs: number;
 }
 
-const createCubeModel = () => BlockModel.fromJson({
+const createCubeModel = (height = 16) => BlockModel.fromJson({
   textures: { all: 'minecraft:block/smoke' },
   elements: [{
     from: [0, 0, 0],
-    to: [16, 16, 16],
+    to: [16, height, 16],
     faces: {
       up: { texture: '#all', cullface: 'up' },
       down: { texture: '#all', cullface: 'down' },
@@ -64,9 +66,11 @@ const createSmokeResources = (): ThreeDBlocksResources => {
   const blockDefinitions = new Map([
     ['minecraft:stone', blockDefinition],
     ['minecraft:glass', blockDefinition],
+    ['minecraft:oak_slab', BlockDefinition.fromJson({variants: {'': {model: 'minecraft:block/smoke_slab'}}})],
   ]);
   const blockModels = new Map([
     ['minecraft:block/smoke_cube', blockModel],
+    ['minecraft:block/smoke_slab', createCubeModel(8)],
   ]);
 
   return {
@@ -89,7 +93,7 @@ const createSmokeResources = (): ThreeDBlocksResources => {
       if (id.toString() === 'minecraft:glass') {
         return { opaque: false, semi_transparent: true };
       }
-      return { opaque: true };
+      return { opaque: id.toString() === 'minecraft:stone' };
     },
     getBlockProperties() {
       return null;
@@ -140,6 +144,22 @@ const createSmokeWorld = () => {
   const world = new BlockWorld(size);
   addSmokeBlocks((pos, id) => world.addBlock(pos, id));
   return world;
+};
+
+const verifyDenseLayer = (world: BlockWorld) => {
+  const slice = world.withLayers(2, 2);
+  for (const size of [8, 10, 16, 24]) {
+    const seen = new Set<number>();
+    for (const chunk of slice.getChunkPositions(size)) {
+      for (const {pos: [x, y, z], state} of slice.iterateBlocksInChunk(chunk, size)) {
+        const index = x * 32 + z;
+        if (y !== 2 || x < 0 || x >= 32 || z < 0 || z >= 32 || seen.has(index) || state.getName().toString() !== 'minecraft:stone')
+          throw new Error(`Incorrect dense layer intersection for chunk size ${size}`);
+        seen.add(index);
+      }
+    }
+    if (seen.size !== 32 * 32) throw new Error(`Missing cells in dense layer for chunk size ${size}`);
+  }
 };
 
 const createView = (size: Vec3) => {
@@ -210,14 +230,66 @@ const postResultIfRequested = async (payload: unknown) => {
   });
 };
 
+const verifyPreviewLayers = async (gl: WebGLRenderingContext | WebGL2RenderingContext, resources: ThreeDBlocksResources) => {
+  const world = new BlockWorld([32, 48, 16]);
+  world.addBlock([0, 15, 0], 'minecraft:stone').addBlock([0, 16, 0], 'minecraft:stone');
+  world.addBlock([0, 32, 0], 'minecraft:stone');
+  const cut = world.withLayers(0, 15), taller = world.withLayers(0, 16);
+  const dirty = world.changedLayerChunks(cut, taller, 16);
+  if (dirty.length !== 2 || !dirty.some(pos => pos[1] === 0) || !dirty.some(pos => pos[1] === 1))
+    throw new Error('A layer change must rebuild both sides of a chunk boundary');
+  const renderer = new ThreeDBlocksRenderer(gl, cut, resources, {chunkSize: 16});
+  try {
+    if (renderer.getStats().triangles !== 12) throw new Error('The cut surface is missing');
+    await renderer.setLayerView(taller, dirty, 1200, new AbortController().signal);
+    if (renderer.getStats().triangles !== 20) throw new Error('The shared solid face was retained');
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await renderer.setLayerView(cut, dirty, 1, cancelled.signal).then(
+      () => { throw new Error('A cancelled slice was published'); },
+      error => { if (error.name !== 'AbortError') throw error; });
+    if (renderer.getStats().triangles !== 20) throw new Error('Cancellation changed the displayed geometry');
+  } finally {
+    renderer.dispose();
+  }
+
+  const wet = new BlockWorld([32, 24, 2]);
+  wet.addBlock([15, 15, 0], 'minecraft:bubble_column').addBlock([16, 15, 0], 'minecraft:water', {level: '4'});
+  wet.addBlock([15, 16, 0], 'minecraft:water');
+  wet.addBlock([14, 15, 0], 'minecraft:oak_slab', {waterlogged: 'true'});
+  const slice = wet.withLayers(15, 15);
+  const left = slice.getBlock([15, 15, 0])!, right = slice.getBlock([16, 15, 0])!;
+  const a = sampleFluidHeights(slice, left, 'water', () => false);
+  const b = sampleFluidHeights(slice, right, 'water', () => false);
+  if (fluidKindForBlockState(left.state) !== 'water' || slice.getBlock([15, 16, 0]) ||
+      a[2] !== b[1] || a[3] !== b[0] || a.some(h => h !== 1))
+    throw new Error('Fluid seam or physical water level changed on slicing');
+  const [leftChunk] = new ChunkMeshBuilder(gl, slice, resources, 16).buildChunks([[0, 0, 0]]);
+  if (!leftChunk.solid?.triangleCount || !leftChunk.transparent?.triangleCount)
+    throw new Error('A waterlogged slab must have both a host mesh and a fluid surface');
+};
+
 export const runThreeDBlocksBrowserSmoke = async (): Promise<ThreeDBlocksSmokeResult> => {
+  const aliases = new BlockWorld([4,1,1]);
+  aliases.addBlock([0,0,0], 'minecraft:slime');
+  aliases.addBlock([1,0,0], 'minecraft:piston');
+  aliases.addBlock([2,0,0], 'minecraft:stickyPistonArmCollision', { facing_direction: 4 });
+  aliases.addBlock([3,0,0], 'test:slime');
+  if (aliases.getBlockState([0,0,0])?.getName().toString() !== 'minecraft:slime_block'
+    || aliases.getBlockState([1,0,0])?.getProperty('extended') !== 'false'
+    || aliases.getBlockState([2,0,0])?.getProperty('facing') !== 'east'
+    || aliases.getBlockState([2,0,0])?.getProperty('type') !== 'sticky'
+    || aliases.getBlockState([3,0,0])?.getName().toString() !== 'test:slime') {
+    throw new Error('BE preview aliases or custom namespaces regressed');
+  }
   const start = performance.now();
   const canvas = createCanvas();
   const { gl, context } = getContext(canvas);
   const resources = createSmokeResources();
+  await verifyPreviewLayers(gl, resources);
   const world = createSmokeWorld();
+  verifyDenseLayer(world);
   const view = createView(world.getSize());
-  const lazyView = mat4.create();
 
   const eagerRenderer = new ThreeDBlocksRenderer(gl, world, resources, {
     chunkSize: 8,
@@ -232,7 +304,11 @@ export const runThreeDBlocksBrowserSmoke = async (): Promise<ThreeDBlocksSmokeRe
   const eagerStats = eagerRenderer.getStats();
   eagerRenderer.dispose();
 
-  const lazyRenderer = new ThreeDBlocksRenderer(gl, world, resources, {
+  const visibilityWorld = new BlockWorld([8, 8, 40]);
+  visibilityWorld.addBlock([4, 4, 4], 'minecraft:stone');
+  visibilityWorld.addBlock([4, 4, 12], 'minecraft:stone').addBlock([3, 4, 12], 'minecraft:glass');
+  visibilityWorld.addBlock([4, 4, 28], 'minecraft:glass');
+  const lazyRenderer = new ThreeDBlocksRenderer(gl, visibilityWorld, resources, {
     chunkSize: 8,
     lazyUpload: true,
     renderDistanceChunks: 1,
@@ -240,13 +316,28 @@ export const runThreeDBlocksBrowserSmoke = async (): Promise<ThreeDBlocksSmokeRe
   });
   const beforeLazyDraw = lazyRenderer.getStats();
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  lazyRenderer.drawStructure(lazyView);
+  const eye: Vec3 = [4, 4, 20];
+  const forward = mat4.lookAt(mat4.create(), eye, [4, 4, 0], [0, 1, 0]);
+  lazyRenderer.drawStructure(forward);
   const lazyStats = lazyRenderer.getStats();
+  lazyRenderer.drawStructure(mat4.lookAt(mat4.create(), eye, [4, 4, 40], [0, 1, 0]));
+  const reverseStats = lazyRenderer.getStats();
+  lazyRenderer.setRenderDistanceChunks(Infinity);
+  lazyRenderer.drawStructure(forward);
+  const unlimitedStats = lazyRenderer.getStats();
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  lazyRenderer.drawStructure(forward);
+  const redrawStats = lazyRenderer.getStats();
+  const redrawPixels = countNonEmptyPixels(gl);
   lazyRenderer.dispose();
   canvas.remove();
 
-  const lazyUploadWorked = beforeLazyDraw.gpuChunks === 0 && lazyStats.gpuChunks > 0;
-  const renderDistanceLimited = lazyStats.visibleChunks > 0 && lazyStats.visibleChunks < lazyStats.chunkCount;
+  const lazyUploadWorked = beforeLazyDraw.gpuChunks === 0 && lazyStats.gpuChunks === 1 &&
+    reverseStats.gpuChunks === 2 && unlimitedStats.gpuChunks === 3 && redrawStats.gpuChunks === 3 &&
+    lazyStats.drawCalls === 2 && reverseStats.drawCalls === 1 && unlimitedStats.drawCalls === 3 &&
+    redrawStats.drawCalls === 3 && redrawPixels > 0;
+  const renderDistanceLimited = lazyStats.visibleChunks === 1 && reverseStats.visibleChunks === 1 &&
+    unlimitedStats.visibleChunks === 2;
   const passed = eagerStats.triangles > 0
     && eagerStats.chunkCount > 0
     && eagerStats.gpuChunks === eagerStats.chunkCount

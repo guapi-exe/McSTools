@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// Bedrock's block palette state version used by current `.mcstructure`
 /// writers.  Without this field Bedrock may treat otherwise valid states as
 /// legacy/unknown states (fluids and block states are especially affected).
-const BEDROCK_BLOCK_STATE_VERSION: i32 = 17_959_425;
+const BEDROCK_BLOCK_STATE_VERSION: i32 = 18_168_865; // blockStates.json, BE 1.21.111
 
 #[derive(Debug)]
 pub struct ToBESchematic {
@@ -342,6 +342,56 @@ impl ToBESchematic {
             );
             entries.insert(index.to_string(), Value::Compound(position_data));
         }
+        // All potted plants share one Bedrock palette entry. The plant itself
+        // belongs to this particular location, not to the shared flower pot.
+        if self
+            .unique_block_states
+            .iter()
+            .any(|b| java_name(b).starts_with("potted_"))
+        {
+            let mut plants = HashMap::new();
+            for record in &self.blocks {
+                let Some(plant) = java_name(&record.block).strip_prefix("potted_") else {
+                    continue;
+                };
+                let plant = plants.entry(plant).or_insert_with(|| {
+                    let name = match plant {
+                        "azalea_bush" => "azalea",
+                        "flowering_azalea_bush" => "flowering_azalea",
+                        other => other,
+                    };
+                    bedrock_map()
+                        .to_bedrock(&BlockData {
+                            id: crate::utils::block_state_pos_list::BlockId {
+                                name: Arc::from(format!("minecraft:{name}")),
+                            },
+                            properties: BTreeMap::new(),
+                        })
+                        .as_ref()
+                        .map(bedrock_palette_entry)
+                });
+                let Some(plant) = plant else { continue };
+                let (x, y, z) = (
+                    record.pos.x - self.start_pos.x,
+                    record.pos.y - self.start_pos.y,
+                    record.pos.z - self.start_pos.z,
+                );
+                let index = (i64::from(x) * i64::from(self.height) + i64::from(y))
+                    * i64::from(self.length)
+                    + i64::from(z);
+                let tile = Value::Compound(HashMap::from([
+                    ("id".into(), Value::String("FlowerPot".into())),
+                    ("isMovable".into(), Value::Byte(1)),
+                    ("PlantBlock".into(), plant.clone()),
+                ]));
+                entries.entry(index.to_string()).or_insert_with(|| {
+                    Value::Compound(HashMap::from([(
+                        "block_entity_data".into(),
+                        localize_block_entity_nbt(&tile, x, y, z),
+                    )]))
+                });
+            }
+        }
         Value::Compound(entries)
     }
 
@@ -538,6 +588,16 @@ fn localize_block_entity_nbt(nbt: &Value, x: i32, y: i32, z: i32) -> Value {
     };
 
     let mut localized = map.clone();
+    if let Some(Value::String(id)) = localized.get_mut("id") {
+        match id.as_str() {
+            "minecraft:blast_furnace" => *id = "BlastFurnace".into(),
+            "minecraft:furnace" => *id = "Furnace".into(),
+            "minecraft:smoker" => *id = "Smoker".into(),
+            "minecraft:comparator" => *id = "Comparator".into(),
+            "minecraft:bell" => *id = "Bell".into(),
+            _ => {}
+        }
+    }
     localized.insert("x".to_string(), Value::Int(x));
     localized.insert("y".to_string(), Value::Int(y));
     localized.insert("z".to_string(), Value::Int(z));
@@ -677,6 +737,137 @@ mod tests {
     use crate::utils::schematic_data::{SchematicData, Size};
     use crate::utils::tile_entities::TileEntitiesList;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn issue_41_state_types_fluids_and_plants_are_position_specific() {
+        use crate::be_schematic::be_schematic::BESchematic;
+        use crate::utils::extend_value::NbtExt;
+        let mut blocks = BlockStatePosList::default();
+        let mut append = |name: &str, props: &[(&str, &str)]| {
+            blocks.add_by_pos(
+                blocks.elements.len() as i32,
+                0,
+                0,
+                Arc::new(BlockData {
+                    id: BlockId {
+                        name: Arc::from(format!("minecraft:{name}")),
+                    },
+                    properties: props
+                        .iter()
+                        .map(|(k, v)| (Arc::from(*k), Arc::from(*v)))
+                        .collect(),
+                }),
+            );
+        };
+        append("blast_furnace", &[("facing", "west"), ("lit", "false")]);
+        append("blast_furnace", &[("facing", "north"), ("lit", "true")]);
+        append("sea_pickle", &[("pickles", "2"), ("waterlogged", "false")]);
+        append("sea_pickle", &[("pickles", "4"), ("waterlogged", "true")]);
+        append("flower_pot", &[]);
+        append("potted_azalea_bush", &[]);
+        append("potted_flowering_azalea_bush", &[]);
+        append("potted_oak_sapling", &[]);
+        append("lantern", &[("hanging", "true"), ("waterlogged", "false")]);
+        append(
+            "bell",
+            &[
+                ("attachment", "ceiling"),
+                ("facing", "west"),
+                ("powered", "false"),
+            ],
+        );
+        let size = Size {
+            width: blocks.elements.len() as i32,
+            height: 1,
+            length: 1,
+        };
+        let mut tiles = TileEntitiesList::default();
+        tiles
+            .elements
+            .push(crate::utils::tile_entities::TileEntities {
+                pos: BlockPos { x: 0, y: 0, z: 0 },
+                nbt: Value::Compound(HashMap::from([(
+                    "id".into(),
+                    Value::String("minecraft:blast_furnace".into()),
+                )])),
+            });
+        let source = SchematicData::new(blocks, tiles, EntitiesList::default(), size);
+        let root = ToBESchematic::new(&source).unwrap().to_be_value().unwrap();
+        let structure = root.get_compound("structure").unwrap();
+        let palette = structure
+            .get_compound("palette")
+            .unwrap()
+            .get_compound("default")
+            .unwrap();
+        let entries = palette.get_list("block_palette").unwrap();
+        let [Value::List(primary), Value::List(fluid)] =
+            structure.get_list("block_indices").unwrap().as_slice()
+        else {
+            panic!()
+        };
+        let state = |layer: &[Value], x: usize| {
+            let Value::Int(index) = layer[x] else {
+                panic!()
+            };
+            let Value::Compound(ref state) = entries[index as usize] else {
+                panic!()
+            };
+            state
+        };
+        let props = |x| state(primary, x).get_compound("states").unwrap();
+        assert_eq!(
+            state(primary, 0).get_str("name").unwrap(),
+            "minecraft:blast_furnace"
+        );
+        assert_eq!(
+            state(primary, 1).get_str("name").unwrap(),
+            "minecraft:lit_blast_furnace"
+        );
+        assert_eq!(
+            props(0).get_str("minecraft:cardinal_direction").unwrap(),
+            "west"
+        );
+        assert_eq!(props(2)["dead_bit"], Value::Byte(1));
+        assert_eq!(props(2)["cluster_count"], Value::Int(1));
+        assert_eq!(fluid[2], Value::Int(-1));
+        assert_eq!(props(3)["dead_bit"], Value::Byte(0));
+        assert_eq!(state(fluid, 3).get_str("name").unwrap(), "minecraft:water");
+        assert_eq!(props(8)["hanging"], Value::Byte(1));
+        assert_eq!(props(9).get_str("attachment").unwrap(), "hanging");
+        let positions = palette.get_compound("block_position_data").unwrap();
+        assert!(!positions.contains_key("4"));
+        let tile = |x| {
+            positions
+                .get_compound(x)
+                .unwrap()
+                .get_compound("block_entity_data")
+                .unwrap()
+        };
+        assert_eq!(tile("0").get_str("id").unwrap(), "BlastFurnace");
+        assert_eq!(
+            tile("5")
+                .get_compound("PlantBlock")
+                .unwrap()
+                .get_str("name")
+                .unwrap(),
+            "minecraft:azalea"
+        );
+        assert_eq!(
+            tile("6")
+                .get_compound("PlantBlock")
+                .unwrap()
+                .get_str("name")
+                .unwrap(),
+            "minecraft:flowering_azalea"
+        );
+        let output = BESchematic {
+            nbt: Value::Compound(root),
+        }
+        .get_blocks_pos()
+        .unwrap();
+        assert_eq!(output.blocks, source.blocks);
+        assert_eq!(output.tile_entities_list.elements.len(), 1);
+    }
 
     #[test]
     fn preserves_leading_air_from_declared_selection_size() {
